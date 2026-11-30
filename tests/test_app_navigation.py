@@ -25,6 +25,7 @@ from plextui.app import (
     LIVE_TV_GUIDE_LOADING_STATUS,
     LoadMoreRow,
     MediaGrid,
+    MediaRow,
     MediaVersionRow,
     OnPlexLiveRow,
     OnPlexRow,
@@ -180,22 +181,31 @@ async def wait_for_playlist_result(
     *,
     expected_calls: list[object],
     expected_status: str,
+    expected_items: list[MediaItem],
     attempts: int = 180,
 ) -> tuple[list[object], str]:
-    # Worker-backed playlist actions can complete their service call and UI
-    # cleanup on different event-loop ticks, especially on hosted Python 3.13.
+    # The worker can complete before Textual has replaced the picker rows.
     status = str(app.query_one("#status").content)
     for _ in range(attempts):
         current_calls = list(calls)
         status = str(app.query_one("#status").content)
-        if current_calls == expected_calls and status == expected_status and not app.picker_visible:
+        rows = list(app.query_one("#media", ListView).children)
+        if (
+            current_calls == expected_calls
+            and status == expected_status
+            and not app.picker_visible
+            and not app.playlist_picker_visible
+            and all(isinstance(row, MediaRow) for row in rows)
+            and [row.media for row in rows] == expected_items
+        ):
             return current_calls, status
         await pilot.pause(0.1)
     raise AssertionError(
         "Timed out waiting for playlist worker result: "
         f"expected_calls={expected_calls!r}, calls={list(calls)!r}, "
         f"expected_status={expected_status!r}, status={status!r}, "
-        f"picker_visible={app.picker_visible!r}, input_mode={app.input_mode!r}"
+        f"picker_visible={app.picker_visible!r}, input_mode={app.input_mode!r}, "
+        f"rows={[type(row).__name__ for row in app.query_one('#media', ListView).children]!r}"
     )
 
 
@@ -5496,7 +5506,9 @@ async def run_add_to_playlist_existing_check():
         await pilot.pause(1.0)
         app.config = AppConfig("http://plex", "token", "client-id")
         app.service = service
-        app.show_media("Movies", [item])
+        state = BrowseState("Movies", [item], total=1)
+        app.browsing_stack = [state]
+        app.show_browse_state(state)
         selected = await wait_for_selected_title(app, pilot, "Movie")
         assert selected is item
 
@@ -5512,6 +5524,7 @@ async def run_add_to_playlist_existing_check():
             service.add_calls,
             expected_calls=[("Favorites", ["Movie"])],
             expected_status="Added Movie to Favorites",
+            expected_items=[item],
         )
 
         assert add_calls == [("Favorites", ["Movie"])]
@@ -5527,7 +5540,9 @@ async def run_add_to_playlist_create_check():
         await pilot.pause(1.0)
         app.config = AppConfig("http://plex", "token", "client-id")
         app.service = service
-        app.show_media("Movies", [item])
+        state = BrowseState("Movies", [item], total=1)
+        app.browsing_stack = [state]
+        app.show_browse_state(state)
         selected = await wait_for_selected_title(app, pilot, "Movie")
         assert selected is item
 
@@ -5544,6 +5559,7 @@ async def run_add_to_playlist_create_check():
             service.create_calls,
             expected_calls=[("Weekend", ["Movie"])],
             expected_status="Created playlist Weekend with Movie",
+            expected_items=[item],
         )
 
         assert create_calls == [("Weekend", ["Movie"])]
@@ -5622,6 +5638,7 @@ async def run_bulk_add_to_playlist_check():
             service.add_calls,
             expected_calls=[("Favorites", ["Movie", "Second"])],
             expected_status="Added 2 selected items to Favorites",
+            expected_items=[first, second],
         )
 
         assert add_calls == [("Favorites", ["Movie", "Second"])]
