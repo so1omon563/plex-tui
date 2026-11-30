@@ -1513,11 +1513,18 @@ async def run_removing_last_loaded_continue_watching_item_keeps_load_more_check(
         app.browsing_stack = [state]
         app.suppress_auto_load = True
         app.show_browse_state(state)
-        await pilot.pause(0.2)
+        assert await wait_for_selected_title(app, pilot, removed.title) is removed
+
         app.apply_continue_watching_removal(removed)
-        await pilot.pause(0.2)
-        assert isinstance(app.query_one("#media", ListView).highlighted_child, LoadMoreRow)
-        app.load_more_media()
+        view = app.query_one("#media", ListView)
+        for _ in range(50):
+            if isinstance(view.highlighted_child, LoadMoreRow):
+                break
+            await pilot.pause(0.1)
+        assert isinstance(view.highlighted_child, LoadMoreRow), "Load more never became the highlighted row"
+        assert calls == []
+
+        await pilot.press("enter")
         selected = await wait_for_selected_title(app, pilot, next_item.title)
         assert calls == [0]
         assert state.items == [next_item]
