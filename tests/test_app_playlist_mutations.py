@@ -5,12 +5,25 @@ from dataclasses import replace
 import pytest
 from textual.widgets import ListView, Static
 
-from plextui.app import BrowseState, PlexTuiApp
+from plextui.app import BrowseState, LoadMoreRow, PlaylistTargetRow, PlexTuiApp, SettingsActionRow
 from plextui.models import MediaItem
 
 
 def media(key, kind="movie"):
     return MediaItem(key, "", kind, key, kind == "movie", object())
+
+@pytest.fixture(autouse=True)
+def disable_startup_plex_connection(monkeypatch):
+    monkeypatch.setattr(PlexTuiApp, "load_server", lambda self: None)
+
+
+async def wait_for_view(pilot, ready):
+    for _ in range(40):
+        await pilot.pause(0.05)
+        if ready():
+            return
+    pytest.fail("The expected Textual view did not become ready")
+
 
 def test_delete_preserves_an_unrelated_paged_view():
     async def check():
@@ -28,7 +41,7 @@ def test_delete_preserves_an_unrelated_paged_view():
             parent = BrowseState("Playlists", [deleted], source="playlists", total=1)
             app.browsing_stack = [parent]
             app.show_browse_state(parent)
-            await pilot.pause()
+            await wait_for_view(pilot, lambda: app.selected_media() is deleted)
             app.action_delete_playlist()
             worker = app.action_delete_playlist()
             assert worker is not None
@@ -37,13 +50,14 @@ def test_delete_preserves_an_unrelated_paged_view():
                 view = BrowseState("Continue Watching", [remaining, next_item], source="continue_watching", next_start=2, total=3)
                 app.browsing_stack = [view]
                 app.show_browse_state(view)
-                await pilot.pause()
+                await wait_for_view(pilot, lambda: bool(app.query(LoadMoreRow)))
                 assert (view.source, view.has_more) == ("continue_watching", True)
             finally:
                 release.set()
             await asyncio.wait_for(worker.wait(), 5)
             await pilot.pause()
             assert (view.items, view.next_start, view.total, view.has_more) == ([remaining, next_item], 2, 3, True)
+            assert app.query(LoadMoreRow)
     asyncio.run(check())
 
 
@@ -70,16 +84,18 @@ def test_append_or_create_does_not_replace_settings(create, error):
             view = BrowseState("Movies", [selected], source="library:library", total=1)
             app.browsing_stack = [view]
             app.show_browse_state(view)
-            await pilot.pause()
-            await asyncio.wait_for(app.action_add_to_playlist().wait(), 5)
-            await pilot.pause()
+            await wait_for_view(pilot, lambda: app.selected_media() is selected)
+            picker_worker = app.action_add_to_playlist()
+            assert picker_worker is not None
+            await asyncio.wait_for(picker_worker.wait(), 5)
+            await wait_for_view(pilot, lambda: bool(app.query(PlaylistTargetRow)))
             assert app.playlist_picker_visible
             worker = app.save_playlist_name_input("playlist") if create else app.choose_playlist_target(playlist)
             assert worker is not None
             try:
                 assert await asyncio.to_thread(started.wait, 3)
                 await pilot.press("comma")
-                await pilot.pause()
+                await wait_for_view(pilot, lambda: bool(app.query(SettingsActionRow)))
                 assert app.settings_visible
                 settings_rows = list(app.query_one("#media", ListView).children)
                 assert settings_rows
