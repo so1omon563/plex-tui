@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.17.37 - 2026-11-30
+
+- Preserve pagination in other views when a playlist deletion finishes in the background.
+- Keep Settings and other views open when adding to or creating a playlist finishes in the background.
+
 ## 0.17.36 - 2026-11-24
 
 - Honor inherited tmux passthrough settings for Kitty artwork, including pane overrides.
