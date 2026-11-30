@@ -363,3 +363,38 @@ def test_missing_version_does_not_leave_previous_player_untracked(app, monkeypat
     assert app.player is None
     assert app.active_playback_media is None
     app.show_playback_error.assert_called_once_with("version unavailable")
+
+
+def test_late_playlist_delete_updates_retained_list_without_repainting(app):
+    deleted, retained = media("deleted", "playlist"), media("retained", "playlist")
+    playlists = BrowseState("Playlists", [deleted, retained], source="playlists", next_start=2, total=3)
+    current = BrowseState("Retained", [media("movie")], source="playlist",
+                          context_media=retained, next_start=1, total=1)
+    app.browsing_stack = [playlists, current]
+
+    app.apply_playlist_delete(deleted, playlists, 0)
+    app.apply_playlist_delete(deleted, playlists, 0)
+
+    assert (playlists.items, playlists.next_start, playlists.total, playlists.page_revision) == ([retained], 1, 2, 1)
+    assert (current.next_start, current.total, current.page_revision) == (1, 1, 0)
+    assert app.browsing_stack == [playlists, current]
+    app.show_browse_state.assert_not_called()
+    app.set_status.assert_not_called()
+
+
+def test_delete_open_playlist_removes_retained_child_even_under_overlay(app):
+    deleted = media("deleted", "playlist")
+    playlists = BrowseState("Playlists", [deleted], source="playlists", total=1)
+    current = BrowseState("Deleted", [media("movie")], source="playlist", context_media=deleted)
+    search = BrowseState("Search", [media("movie")], source="fuzzy_search")
+    app.browsing_stack = [playlists, current, search]
+    app.search_return_state = current
+    app.settings_visible = True
+
+    app.apply_playlist_delete(deleted, current, 0)
+
+    assert app.browsing_stack == [playlists]
+    assert playlists.items == []
+    assert app.search_return_state is None
+    app.show_browse_state.assert_not_called()
+    app.focus_media_browser.assert_not_called()

@@ -3544,18 +3544,20 @@ class PlexTuiApp(App[None]):
             self.set_status("No media selected for playlist")
             return None
         self.set_status(f"Adding {playlist_items_label(items)} to {playlist.title}...")
-        return self.add_items_to_playlist(playlist, items)
+        return self.add_items_to_playlist(playlist, items, self.current_browse_state(), self.navigation_token)
 
     @work(thread=True, exclusive=True, group="playlist")
-    def add_items_to_playlist(self, playlist: MediaItem, items: list[MediaItem]) -> None:
+    def add_items_to_playlist(
+        self, playlist: MediaItem, items: list[MediaItem], state: BrowseState | None, token: int,
+    ) -> None:
         if self.service is None:
             return
         try:
             updated_playlist = self.service.add_items_to_playlist(playlist, items)
         except Exception as exc:
-            self.call_from_thread(self.show_error, f"failed to add to playlist: {exc}")
+            self.call_playlist_picker_from_thread(state, token, items, self.show_error, f"failed to add to playlist: {exc}")
             return
-        self.call_from_thread(self.finish_playlist_add, updated_playlist, items)
+        self.call_playlist_picker_from_thread(state, token, items, self.finish_playlist_add, updated_playlist, items)
 
     def prompt_playlist_name(self) -> None:
         items = self.playlist_picker_items or ([self.playlist_picker_item] if self.playlist_picker_item is not None else [])
@@ -3585,7 +3587,7 @@ class PlexTuiApp(App[None]):
             return None
         self.input_mode = ""
         self.set_status(f"Creating playlist {title}...")
-        return self.create_playlist_from_items(title, items)
+        return self.create_playlist_from_items(title, items, self.current_browse_state(), self.navigation_token)
 
     def playlist_action_target(self) -> MediaItem | None:
         media = self.selected_media()
@@ -3661,7 +3663,7 @@ class PlexTuiApp(App[None]):
         self.focus_media_browser()
         self.set_status(status)
 
-    def action_delete_playlist(self) -> None:
+    def action_delete_playlist(self) -> object | None:
         playlist = self.playlist_action_target()
         if playlist is None:
             self.set_status("Select or open a playlist before deleting")
@@ -3674,37 +3676,72 @@ class PlexTuiApp(App[None]):
             self.set_status(f"Press D again to delete playlist {playlist.title}")
             return
         self.pending_confirmation_action = ""
+        self.playlist_picker_item = None
         self.set_status(f"Deleting playlist {playlist.title}...")
-        return self.delete_playlist(playlist)
+        return self.delete_playlist(playlist, self.current_browse_state(), self.navigation_token)
 
     @work(thread=True, exclusive=True, group="playlist")
-    def delete_playlist(self, playlist: MediaItem) -> None:
-        if self.service is None:
+    def delete_playlist(self, playlist: MediaItem, state: BrowseState | None, token: int) -> None:
+        service = self.service
+        if service is None:
             return
         try:
-            self.service.delete_playlist(playlist)
+            service.delete_playlist(playlist)
         except Exception as exc:
-            self.call_from_thread(self.show_error, f"failed to delete playlist: {exc}")
+            self.call_browse_from_thread(state, token, self.show_error, f"failed to delete playlist: {exc}")
             return
-        self.call_from_thread(self.apply_playlist_delete, playlist)
 
-    def apply_playlist_delete(self, playlist: MediaItem) -> None:
-        self.playlist_picker_item = None
-        self.pending_confirmation_action = ""
+        def apply() -> None:
+            if self.service is service:
+                self.apply_playlist_delete(playlist, state, token)
+
+        self.call_from_thread(apply)
+
+    def apply_playlist_delete(self, playlist: MediaItem, origin: BrowseState | None, token: int) -> None:
+        current = self.current_browse_state()
+        current_changed = False
+        deleted_context_index = None
+        for index, state in enumerate(self.browsing_stack):
+            if is_playlist_browse_state(state) and state.context_media is not None and state.context_media.key == playlist.key:
+                deleted_context_index = index
+                break
+            remaining = [item for item in state.items if item.kind != "playlist" or item.key != playlist.key]
+            removed_count = len(state.items) - len(remaining)
+            if not removed_count:
+                continue
+            state.items = remaining
+            if state.total is not None:
+                state.total = max(0, state.total - removed_count)
+            state.next_start = max(0, state.next_start - removed_count)
+            state.page_revision += 1
+            current_changed |= state is current
+
+        if deleted_context_index is not None:
+            discarded = self.browsing_stack[deleted_context_index:]
+            del self.browsing_stack[deleted_context_index:]
+            if any(state is self.search_return_state for state in discarded):
+                self.search_return_state = None
+            current_changed = True
+
+        if self.browse_overlay_visible():
+            return
+        origin_is_current = (
+            current is origin and self.navigation_token == token and not self.pending_confirmation_action
+        )
         status = f"Deleted playlist {playlist.title}"
         state = self.current_browse_state()
-        if state is not None:
-            if is_playlist_browse_state(state) and state.context_media is not None and state.context_media.key == playlist.key:
-                self.browsing_stack.pop()
-                state = self.current_browse_state()
-            if state is not None:
-                state.items = [item for item in state.items if item.key != playlist.key]
-                state.total = max(0, state.total - 1) if state.total else len(state.items)
-                state.page_revision += 1
-                self.show_browse_state(state)
-                self.focus_media_browser()
-        self.set_status(status)
-        self.set_timer(0.2, lambda: self.set_status(status), name="playlist-delete-status")
+        if current_changed:
+            if state is None:
+                self.show_empty_state("Playlists", "Playlist deleted")
+            else:
+                selected = self.selected_media() if deleted_context_index is None else None
+                self.show_browse_state(
+                    state,
+                    selected_key=selected.key if selected is not None else None,
+                    status_after_refresh=status if origin_is_current else None,
+                )
+        if origin_is_current:
+            self.set_status(status)
 
     def replace_playlist_reference(self, playlist_key: str, playlist: MediaItem) -> None:
         for state in self.browsing_stack:
@@ -3715,15 +3752,37 @@ class PlexTuiApp(App[None]):
                     state.title = playlist.title
 
     @work(thread=True, exclusive=True, group="playlist")
-    def create_playlist_from_items(self, title: str, items: list[MediaItem]) -> None:
+    def create_playlist_from_items(
+        self, title: str, items: list[MediaItem], state: BrowseState | None, token: int,
+    ) -> None:
         if self.service is None:
             return
         try:
             playlist = self.service.create_playlist_from_items(title, items)
         except Exception as exc:
-            self.call_from_thread(self.show_error, f"failed to create playlist: {exc}")
+            self.call_playlist_picker_from_thread(state, token, items, self.show_error, f"failed to create playlist: {exc}")
             return
-        self.call_from_thread(self.finish_playlist_add, playlist, items, created=True)
+        self.call_playlist_picker_from_thread(state, token, items, self.finish_playlist_add, playlist, items, True)
+
+    def call_playlist_picker_from_thread(
+        self, state: BrowseState | None, token: int, items: list[MediaItem],
+        callback: Callable[..., Any], *args: object,
+    ) -> None:
+        worker = get_current_worker()
+
+        def apply() -> None:
+            if (
+                not worker.is_cancelled
+                and self.current_browse_state() is state
+                and self.navigation_token == token
+                and self.picker_visible
+                and self.playlist_picker_visible
+                and self.playlist_picker_items is items
+                and not (self.input_mode or self.settings_visible or self.help_visible)
+            ):
+                callback(*args)
+
+        self.call_from_thread(apply)
 
     def finish_playlist_add(self, playlist: MediaItem, items: list[MediaItem], created: bool = False) -> None:
         item_label = playlist_items_label(items)
@@ -3733,13 +3792,12 @@ class PlexTuiApp(App[None]):
         self.playlist_picker_item = None
         self.playlist_picker_items = []
         self.bulk_selected_keys.clear()
-        if self.browsing_stack:
-            state = self.browsing_stack[-1]
-            self.show_browse_state(state, selected_key=self.picker_media_key)
+        state = self.current_browse_state()
+        if state is not None:
+            self.show_browse_state(state, selected_key=self.picker_media_key, status_after_refresh=status)
         self.picker_media_key = None
         self.focus_media_browser()
         self.set_status(status)
-        self.set_timer(0.2, lambda: self.set_status(status), name="playlist-add-status")
 
     def apply_live_stream_choice(self, choice: StreamChoice, stream_type: str) -> bool:
         if self.player is None or not self.player.active or not self.picker_media_key:
