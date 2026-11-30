@@ -29,6 +29,7 @@ def app(monkeypatch, tmp_path):
     app.input_mode = ""
     app.playlist_picker_item = None
     app.search_token = 0
+    app.search_return_state = None
     app.navigation_token = 0
     app.navigation_worker = None
     app.loading_more = False
@@ -386,7 +387,7 @@ def test_delete_open_playlist_removes_retained_child_even_under_overlay(app):
     deleted = media("deleted", "playlist")
     playlists = BrowseState("Playlists", [deleted], source="playlists", total=1)
     current = BrowseState("Deleted", [media("movie")], source="playlist", context_media=deleted)
-    search = BrowseState("Search", [media("movie")], source="fuzzy_search")
+    search = BrowseState("Search", [media("movie")], source="fuzzy_search", context_media=deleted)
     app.browsing_stack = [playlists, current, search]
     app.search_return_state = current
     app.settings_visible = True
@@ -398,3 +399,22 @@ def test_delete_open_playlist_removes_retained_child_even_under_overlay(app):
     assert app.search_return_state is None
     app.show_browse_state.assert_not_called()
     app.focus_media_browser.assert_not_called()
+
+
+def test_delete_keeps_newer_episode_context_open(app):
+    deleted = media("deleted", "playlist")
+    episode = media("episode", "episode")
+    playlists = BrowseState("Playlists", [deleted], source="playlists", total=1)
+    playlist = BrowseState("Deleted", [episode], source="playlist", context_media=deleted)
+    season = BrowseState("Season", [episode], source="library", context_media=media("season", "season"))
+    app.browsing_stack = [playlists, playlist, season]
+    app.navigation_token = 1
+
+    app.apply_playlist_delete(deleted, playlist, 0)
+
+    assert app.browsing_stack == [playlists, season]
+    assert playlists.items == []
+    assert app.current_browse_state() is season
+    app.show_browse_state.assert_not_called()
+    app.focus_media_browser.assert_not_called()
+    app.set_status.assert_not_called()

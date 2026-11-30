@@ -3700,11 +3700,16 @@ class PlexTuiApp(App[None]):
     def apply_playlist_delete(self, playlist: MediaItem, origin: BrowseState | None, token: int) -> None:
         current = self.current_browse_state()
         current_changed = False
-        deleted_context_index = None
-        for index, state in enumerate(self.browsing_stack):
-            if is_playlist_browse_state(state) and state.context_media is not None and state.context_media.key == playlist.key:
-                deleted_context_index = index
-                break
+        current_was_deleted = False
+        retained_states = []
+        for state in self.browsing_stack:
+            context = state.context_media
+            if context is not None and context.kind == "playlist" and context.key == playlist.key:
+                if self.search_return_state is state:
+                    self.search_return_state = None
+                current_was_deleted |= state is current
+                continue
+            retained_states.append(state)
             remaining = [item for item in state.items if item.kind != "playlist" or item.key != playlist.key]
             removed_count = len(state.items) - len(remaining)
             if not removed_count:
@@ -3715,13 +3720,7 @@ class PlexTuiApp(App[None]):
             state.next_start = max(0, state.next_start - removed_count)
             state.page_revision += 1
             current_changed |= state is current
-
-        if deleted_context_index is not None:
-            discarded = self.browsing_stack[deleted_context_index:]
-            del self.browsing_stack[deleted_context_index:]
-            if any(state is self.search_return_state for state in discarded):
-                self.search_return_state = None
-            current_changed = True
+        self.browsing_stack[:] = retained_states
 
         if self.browse_overlay_visible():
             return
@@ -3730,11 +3729,11 @@ class PlexTuiApp(App[None]):
         )
         status = f"Deleted playlist {playlist.title}"
         state = self.current_browse_state()
-        if current_changed:
+        if current_changed or current_was_deleted:
             if state is None:
                 self.show_empty_state("Playlists", "Playlist deleted")
             else:
-                selected = self.selected_media() if deleted_context_index is None else None
+                selected = None if current_was_deleted else self.selected_media()
                 self.show_browse_state(
                     state,
                     selected_key=selected.key if selected is not None else None,
