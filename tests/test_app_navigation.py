@@ -1126,6 +1126,7 @@ def test_detail_artwork_callback_preserves_context_actions(monkeypatch, full_ite
     app = PlexTuiApp()
     app.config = AppConfig("http://plex", "token", "client-id")
     app.detail_refresh_token = 1
+    app.detail_cache_invalidated_at = {}
     app.browsing_stack = [state]
     app.selected_media = lambda: full_item
     app.call_from_thread = lambda callback, *args: callback(*args)
@@ -1173,6 +1174,7 @@ def test_detail_refresh_reuses_cached_reload():
     app = PlexTuiApp()
     app.config = AppConfig("http://plex", "token", "client-id", media_view="list")
     app.detail_cache = {}
+    app.detail_cache_invalidated_at = {}
     app.detail_refresh_token = 1
 
     class ReloadableRaw(Raw):
@@ -5720,24 +5722,55 @@ async def run_bulk_remove_from_playlist_check():
 
 
 async def run_rename_playlist_check():
+    class ReloadablePlaylistRaw:
+        TYPE = "playlist"
+
+        def reload(self):
+            return self
+
     service = PlaylistService()
+    service.playlist = replace(service.playlist, raw=ReloadablePlaylistRaw())
+    other = MediaItem("Other playlist", "", "playlist", "playlist-2", False, Raw())
     app = PlexTuiApp()
     async with app.run_test() as pilot:
-        await pilot.pause(1.0)
-        app.config = AppConfig("http://plex", "token", "client-id")
+        app.config = AppConfig("http://plex", "token", "client-id", media_view="list")
         app.service = service
-        app.browsing_stack = [BrowseState("Playlists", [service.playlist], source="playlists", total=1)]
-        app.show_browse_state(app.browsing_stack[-1])
-        await pilot.pause(0.2)
+        playlist_key = service.playlist.key
+        state = BrowseState("Playlists", [service.playlist, other], source="playlists", total=2)
+        app.browsing_stack = [state]
+        app.show_browse_state(state)
+        app.focus_media_browser()
 
-        app.action_rename_playlist()
-        worker = app.save_playlist_rename_input("Road Trip")
-        assert worker is not None
+        for _ in range(80):
+            if playlist_key in app.detail_cache:
+                break
+            await pilot.pause(0.1)
+        assert app.detail_cache[playlist_key].title == "Favorites"
+        selected = await wait_for_selected_title(app, pilot, "Favorites")
+        assert selected is service.playlist
+
+        await pilot.press("e")
+        assert app.input_mode == "playlist_rename"
+        app.query_one("#search").value = "Road Trip"
+        await pilot.press("enter")
         status = await wait_for_status(app, pilot, "Renamed playlist to Road Trip")
 
         assert service.rename_calls == [("Favorites", "Road Trip")]
-        assert [item.title for item in app.browsing_stack[-1].items] == ["Road Trip"]
+        assert [item.title for item in state.items] == ["Road Trip", "Other playlist"]
         assert status == "Renamed playlist to Road Trip"
+
+        for _ in range(80):
+            cached = app.detail_cache.get(playlist_key)
+            if cached is not None and cached.title == "Road Trip":
+                break
+            await pilot.pause(0.1)
+        assert app.detail_cache[playlist_key].title == "Road Trip"
+        assert app.query_one("#detail-content").content.splitlines()[0] == "Road Trip"
+        await pilot.press("down")
+        assert (await wait_for_selected_title(app, pilot, "Other playlist")) is other
+        await pilot.press("up")
+        assert (await wait_for_selected_title(app, pilot, "Road Trip")) is service.playlist
+        assert app.query_one("#detail-content").content.splitlines()[0] == "Road Trip"
 
 
 async def run_delete_playlist_check():
