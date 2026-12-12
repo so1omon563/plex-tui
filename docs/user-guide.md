@@ -101,6 +101,17 @@ streams that Plex's own clients may handle differently. Plex Web may show
 Widevine-protected Live TV channels, such as DRM-capable category rows, that
 plex-tui intentionally omits from the hosted Live TV channel list.
 
+## Unwatched Movies
+
+Highlight a movie library, press `Space`, and choose **Unwatched**. If you
+swapped the library actions in Settings, use `Enter` instead. Plex filters the
+library for the active profile before paging, so you don't need to load the
+whole library first.
+
+Use `/` to search unwatched movies in that library or `g` to search all
+libraries. Marking a movie watched with `w` removes it from Unwatched.
+`Esc` takes you back from search results to Unwatched, then to the library menu.
+
 ## Playback
 
 Playback is launched through `mpv`. By default, plex-tui opens an external mpv

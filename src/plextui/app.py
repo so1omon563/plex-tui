@@ -91,6 +91,7 @@ from .player import (
     transcode_quality_label,
 )
 from .plex_service import (
+    MediaPage,
     PlexService,
     availability_urls,
     episode_parent_key,
@@ -163,6 +164,33 @@ class BrowseState:
     discover_media_type: str = "movies_shows"
     guide_date: date | None = None
     page_revision: int = 0
+
+    @property
+    def unwatched_only(self) -> bool:
+        return self.source in {"library:unwatched", "unwatched_search"}
+
+    def search_page(self, service: PlexService, start: int, size: int) -> MediaPage:
+        if self.unwatched_only:
+            if self.selected_library is None:
+                raise ValueError("Missing movie library for Unwatched")
+            return service.unwatched_page(self.selected_library, start, size, self.search_query)
+        return service.search_page(self.search_query, self.selected_library, start, size)
+
+    def remove_unwatched_movie(self, key: str, *, expected_revision: int | None = None) -> bool:
+        # A search can find an item beyond the parent's loaded prefix. In
+        # that case its total shrinks but the next page starts at the same row.
+        remaining = [item for item in self.items if item.key != key]
+        removed = len(self.items) - len(remaining)
+        # A newer page result may already count this removal. Without a row
+        # to remove, only adjust the total of the snapshot we started from.
+        if not removed and expected_revision is not None and self.page_revision != expected_revision:
+            return False
+        self.items = remaining
+        self.next_start = max(0, self.next_start - removed)
+        if self.total is not None:
+            self.total = max(self.next_start, self.total - max(1, removed))
+        self.page_revision += 1
+        return True
 
     @property
     def has_more(self) -> bool:
@@ -1796,12 +1824,7 @@ class PlexTuiApp(App[None]):
                     next_start = 0
                     total = 0
                     for start in range(0, loaded_count, self.config.page_size):
-                        page = self.service.search_page(
-                            state.search_query,
-                            state.selected_library,
-                            start,
-                            self.config.page_size,
-                        )
+                        page = state.search_page(self.service, start, self.config.page_size)
                         next_start = page.next_start
                         total = page.total
                         items.extend(page.items)
@@ -1839,13 +1862,23 @@ class PlexTuiApp(App[None]):
         def apply() -> None:
             if self.current_browse_state() is not state or state.page_revision != page_revision:
                 return
+            target_key = selected_key
+            if state.unwatched_only:
+                selected = self.selected_media() if not self.browse_overlay_visible() else None
+                target_key = selected.key if selected else selected_key
+                fresh_keys = {item.key for item in items}
+                if target_key not in fresh_keys and items:
+                    index = selected_media_index(state.items, target_key)
+                    target_key = items[min(index, len(items) - 1)].key
+                if (played_media is not None and played_media.key not in fresh_keys
+                        and any(item.key == played_media.key for item in state.items)):
+                    self.remove_from_unwatched_parent(state, played_media.key)
             state.items = items
             state.next_start = next_start
             state.total = total
             state.page_revision += 1
             if self.browse_overlay_visible():
                 return
-            target_key = selected_key
             if source == "continue_watching":
                 target_key = continue_watching_playback_selection(played_media, items, selected_key)
             self.show_browse_state(state, selected_key=target_key)
@@ -1999,7 +2032,7 @@ class PlexTuiApp(App[None]):
                     self.config.page_size,
                 )
             elif state.search:
-                page = self.service.search_page(state.search_query, state.selected_library, state.next_start, self.config.page_size)
+                page = state.search_page(self.service, state.next_start, self.config.page_size)
             elif state.source == "continue_watching":
                 page = self.service.continue_watching_page(state.next_start, self.config.page_size)
             elif state.source.startswith("library:"):
@@ -4053,7 +4086,7 @@ class PlexTuiApp(App[None]):
         if not query:
             return
         local_source = None if global_search else self.fuzzy_search_source()
-        if local_source is not None and fuzzy_source_is_complete(local_source):
+        if local_source is not None and can_search_locally(local_source):
             matches = fuzzy_match_media(query, local_source.items)
             title = f"Fuzzy search: {query}"
 
@@ -4090,6 +4123,14 @@ class PlexTuiApp(App[None]):
                 return
         scope = "all libraries" if global_search else "current library"
         title = f"Global search: {query}" if global_search else f"Search: {query}"
+        unwatched = local_source is not None and local_source.unwatched_only
+        if unwatched:
+            scope = "unwatched movies"
+            title = f"Unwatched search: {query}"
+        state = BrowseState(
+            title, [], library, search=True, search_query=query, global_search=global_search,
+            source="unwatched_search" if unwatched else "library",
+        )
 
         def show_search_loading() -> None:
             if self.search_was_cancelled(token):
@@ -4102,7 +4143,7 @@ class PlexTuiApp(App[None]):
             return
         started = time.perf_counter()
         try:
-            page = self.service.search_page(query, library, 0, self.config.page_size)
+            page = state.search_page(self.service, 0, self.config.page_size)
         except Exception as exc:
             message = str(exc)
 
@@ -4126,16 +4167,9 @@ class PlexTuiApp(App[None]):
                 self.search_return_state = None
             if self.browsing_stack and self.browsing_stack[-1].search:
                 self.browsing_stack.pop()
-            state = BrowseState(
-                title,
-                page.items,
-                library,
-                search=True,
-                search_query=query,
-                global_search=global_search,
-                next_start=page.next_start,
-                total=page.total,
-            )
+            state.items = page.items
+            state.next_start = page.next_start
+            state.total = page.total
             self.browsing_stack.append(state)
             self.show_browse_state(state)
             if not live:
@@ -4210,7 +4244,7 @@ class PlexTuiApp(App[None]):
             self.restore_fuzzy_search_source()
             return True
         local_source = self.fuzzy_search_source()
-        if local_source is None or (require_complete and not fuzzy_source_is_complete(local_source)):
+        if local_source is None or (require_complete and not can_search_locally(local_source)):
             return False
         matches = fuzzy_match_media(query, local_source.items)
         self.show_fuzzy_search_results(query, local_source, matches, focus=focus)
@@ -4409,7 +4443,9 @@ class PlexTuiApp(App[None]):
         target_watched, _ = watched_state_action(media.raw)
         target = "watched" if target_watched else "unwatched"
         self.set_status(f"Marking {media.title} {target}...")
-        return self.toggle_watched_state(media, self.current_browse_state(), self.navigation_token)
+        state = self.current_browse_state()
+        parent = self.unwatched_search_parent(state) if state is not None else None
+        return self.toggle_watched_state(media, state, self.navigation_token, parent)
 
     def action_remove_continue_watching(self) -> None:
         media = self.selected_media()
@@ -4513,13 +4549,16 @@ class PlexTuiApp(App[None]):
         self.set_status(status)
 
     @work(thread=True, exclusive=True, group="watched")
-    def toggle_watched_state(self, media: MediaItem, state: BrowseState | None, token: int) -> None:
+    def toggle_watched_state(
+        self, media: MediaItem, state: BrowseState | None, token: int, parent: BrowseState | None = None,
+    ) -> None:
         if state is not None and state.source == "continue_watching":
             media = self.resolve_continue_watching_watched_media(media)
         target_watched, method = watched_state_action(media.raw)
         if not callable(method):
             self.call_browse_from_thread(state, token, self.set_status, "Selected item does not support watched state changes")
             return
+        parent_revision = parent.page_revision if parent is not None else None
         try:
             result = method()
             updated_raw = result or media.raw
@@ -4533,7 +4572,56 @@ class PlexTuiApp(App[None]):
             except Exception:
                 pass
         updated_media = replace(media, raw=updated_raw)
+        if target_watched and state is not None and state.unwatched_only:
+            self.call_from_thread(self.apply_unwatched_removal, media, state, token, parent, parent_revision)
+            return
         self.call_browse_from_thread(state, token, self.apply_watched_state, updated_media, target_watched)
+
+    def unwatched_search_parent(self, state: BrowseState) -> BrowseState | None:
+        if state.source == "unwatched_search" and len(self.browsing_stack) > 1:
+            parent = self.browsing_stack[-2]
+            if parent.source == "library:unwatched" and parent.selected_library is state.selected_library:
+                return parent
+        return None
+
+    def remove_from_unwatched_parent(self, state: BrowseState, key: str) -> None:
+        parent = self.unwatched_search_parent(state)
+        if parent is not None:
+            parent.remove_unwatched_movie(key)
+
+    def apply_unwatched_removal(
+        self, media: MediaItem, state: BrowseState, token: int, parent: BrowseState | None,
+        parent_revision: int | None,
+    ) -> None:
+        if not any(item.key == media.key for item in state.items):
+            return
+        current = self.current_browse_state()
+        retained_parent = parent is not None and any(view is parent for view in self.browsing_stack)
+        if current is not state and not retained_parent:
+            return
+
+        # The parent captured when the action started can survive an Escape
+        # even though the search result state no longer belongs to the stack.
+        repaint = not self.browse_overlay_visible() and (
+            (current is state and self.navigation_token == token)
+            or (retained_parent and current is parent and self.navigation_worker is None)
+        )
+        selected = self.selected_media() if repaint else None
+        index = selected_media_index(current.items, media.key) if repaint and current is not None else 0
+        self.detail_cache.pop(media.key, None)
+        state.remove_unwatched_movie(media.key)
+        if retained_parent and parent is not None:
+            parent_changed = parent.remove_unwatched_movie(media.key, expected_revision=parent_revision)
+            if current is parent and not parent_changed:
+                return
+        if not repaint or current is None:
+            return
+        selected_key = selected.key if selected is not None else None
+        if selected_key == media.key:
+            selected_key = current.items[min(index, len(current.items) - 1)].key if current.items else None
+        status = f"Marked {media.title} watched"
+        self.show_browse_state(current, selected_key=selected_key, status_after_refresh=status)
+        self.set_status(status)
 
     def resolve_continue_watching_watched_media(self, media: MediaItem) -> MediaItem:
         resolve_media = getattr(self.service, "media_from_key", None)
@@ -6731,6 +6819,7 @@ LIBRARY_MENU_ENTRIES = (
     ("collections", "Collections", "Browse collections from this Plex library."),
     ("playlists", "Playlists", "Browse playlists connected to this Plex library."),
     ("categories", "Categories", "Browse genre/category groupings from this Plex library."),
+    ("unwatched", "Unwatched", "Browse movies Plex reports as unwatched."),
 )
 
 
@@ -6741,6 +6830,7 @@ LIBRARY_ENTRY_GLYPHS = {
     "collections": "◇",
     "playlists": "▤",
     "categories": "◈",
+    "unwatched": "○",
 }
 
 
@@ -6748,6 +6838,7 @@ def library_menu_rows(library: LibraryItem) -> list[LibraryMenuRow]:
     return [
         LibraryMenuRow(library, entry, label, description)
         for entry, label, description in LIBRARY_MENU_ENTRIES
+        if entry != "unwatched" or library.kind == "movie"
     ]
 
 
@@ -6773,6 +6864,7 @@ def library_row_description(library: LibraryItem, config: AppConfig) -> str:
         f"Space: {space_action}",
         "",
         "Library view opens all items. Browse view lets you choose Recently Added, Recommended, Collections, Playlists, or Categories.",
+        *(["Choose Unwatched to browse movies you haven't watched."] if library.kind == "movie" else []),
     ])
 
 
@@ -6788,11 +6880,14 @@ def library_menu_description(library: LibraryItem) -> str:
         "◇ Collections: library collections.",
         "▤ Playlists: library playlists.",
         "◈ Categories: genre/category groupings.",
+        *(["○ Unwatched: movies Plex marks as unwatched."] if library.kind == "movie" else []),
     ])
 
 
-def fuzzy_source_is_complete(state: BrowseState) -> bool:
-    return not state.has_more
+def can_search_locally(state: BrowseState) -> bool:
+    # Keep Unwatched searches on Plex even on the last page so a playback
+    # refresh can reapply both the title query and the active profile's filter.
+    return not state.has_more and not state.unwatched_only
 
 
 def context_hint(row: object) -> str:
@@ -7387,6 +7482,8 @@ def in_progress_count(items: list[MediaItem]) -> int:
 def empty_state_message(state: BrowseState) -> str:
     if state.search:
         return "No matching media"
+    if state.unwatched_only:
+        return "No unwatched movies"
     if state.source == "continue_watching":
         return "Nothing in progress"
     if state.source == "livetv":

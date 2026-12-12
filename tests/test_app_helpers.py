@@ -2534,6 +2534,7 @@ def test_library_menu_rows_list_supported_entrypoints():
         "collections",
         "playlists",
         "categories",
+        "unwatched",
     ]
     assert [row.label_text for row in rows] == [
         "Library",
@@ -2542,6 +2543,7 @@ def test_library_menu_rows_list_supported_entrypoints():
         "Collections",
         "Playlists",
         "Categories",
+        "Unwatched",
     ]
     assert [row.display_text for row in rows] == [
         "▦ Library",
@@ -2550,7 +2552,11 @@ def test_library_menu_rows_list_supported_entrypoints():
         "◇ Collections",
         "▤ Playlists",
         "◈ Categories",
+        "○ Unwatched",
     ]
+    for kind in ("show", "artist", "photo"):
+        other = LibraryItem("Other", "2", kind, object())
+        assert "unwatched" not in [row.entry for row in library_menu_rows(other)]
 
 
 def render_plain(renderable: object, width: int = 100) -> str:
