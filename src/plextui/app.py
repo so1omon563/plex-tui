@@ -766,6 +766,7 @@ class PlexTuiApp(App[None]):
     detail_refresh_timer: Timer | None
     detail_artwork_timer: Timer | None
     detail_cache: dict[str, MediaItem]
+    detail_cache_invalidated_at: dict[str, int]
     libraries: list[LibraryItem]
 
     def compose(self) -> ComposeResult:
@@ -826,6 +827,7 @@ class PlexTuiApp(App[None]):
         self.detail_refresh_timer = None
         self.detail_artwork_timer = None
         self.detail_cache = {}
+        self.detail_cache_invalidated_at = {}
         self.libraries = []
         self.config = default_config()
         config_error = ""
@@ -950,6 +952,7 @@ class PlexTuiApp(App[None]):
             self.config = config
             self.service = service
             self.detail_cache = {}
+            self.detail_cache_invalidated_at = {}
             self.libraries = libraries
             self.rendered_grid_artwork_cache = {}
             self.apply_config_theme()
@@ -1260,6 +1263,7 @@ class PlexTuiApp(App[None]):
             self.pending_profile_choice = None
             self.settings_visible = False
             self.detail_cache = {}
+            self.detail_cache_invalidated_at = {}
             self.set_status(f"Switched to {choice.title}. Reconnecting...")
             self.load_server()
 
@@ -2420,10 +2424,11 @@ class PlexTuiApp(App[None]):
         if token != self.detail_refresh_token:
             write_performance_log("detail_refresh_skipped", started, f"title={item.title!r} reason=stale")
             return
-        cached_item = self.detail_cache.get(item.key)
+        cache = self.detail_cache
+        cached_item = cache.get(item.key)
         if cached_item is not None:
             write_performance_log("detail_cache_hit", started, f"title={item.title!r}")
-            self.call_from_thread(self.apply_media_details, cached_item, token)
+            self.call_from_thread(self.finish_media_detail_refresh, cached_item, token, cache, False)
             return
         if not hasattr(item.raw, "reload"):
             return
@@ -2439,10 +2444,18 @@ class PlexTuiApp(App[None]):
             )
         except Exception:
             return
-        self.detail_cache[item.key] = full_item
         write_performance_log("detail_reload", started, f"title={item.title!r}")
+        self.call_from_thread(self.finish_media_detail_refresh, full_item, token, cache, True)
 
-        self.call_from_thread(self.apply_media_details, full_item, token)
+    def finish_media_detail_refresh(
+        self, item: MediaItem, token: int, cache: dict[str, MediaItem], reloaded: bool,
+    ) -> None:
+        # Serialize cache writes and rename invalidation on the UI thread.
+        if cache is not self.detail_cache or token <= self.detail_cache_invalidated_at.get(item.key, -1):
+            return
+        if reloaded:
+            cache[item.key] = item
+        self.apply_media_details(item, token)
 
     def apply_media_details(self, full_item: MediaItem, token: int) -> None:
         details = media_details(full_item)
@@ -2554,7 +2567,10 @@ class PlexTuiApp(App[None]):
             return
 
         def update_artwork() -> None:
-            if token != self.detail_refresh_token:
+            if (
+                token != self.detail_refresh_token
+                or token <= self.detail_cache_invalidated_at.get(full_item.key, -1)
+            ):
                 return
             selected = self.selected_media()
             if selected is not None and selected.key == full_item.key:
@@ -3654,6 +3670,8 @@ class PlexTuiApp(App[None]):
             self.playlist_picker_item is not None and self.playlist_picker_item.key == old_playlist.key
         ):
             self.playlist_picker_item = None
+        self.detail_cache.pop(old_playlist.key, None)
+        self.detail_cache_invalidated_at[old_playlist.key] = self.detail_refresh_token
         self.replace_playlist_reference(old_playlist.key, renamed)
         if not affected or self.browse_overlay_visible():
             return
