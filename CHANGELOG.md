@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep loaded pages, nearby focus, and other bulk selections when marking an item watched in Continue Watching.
+
 ## 0.17.37 - 2026-11-30
 
 - Preserve pagination in other views when a playlist deletion finishes in the background.
