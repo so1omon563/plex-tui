@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the details pane in sync after a playlist is renamed.
+
 ## 0.17.37 - 2026-11-30
 
 - Preserve pagination in other views when a playlist deletion finishes in the background.

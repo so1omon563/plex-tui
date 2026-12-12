@@ -25,6 +25,8 @@ def app(monkeypatch, tmp_path):
     app.browsing_stack = []
     app.bulk_selected_keys = set()
     app.detail_cache = {}
+    app.detail_cache_invalidated_at = {}
+    app.detail_refresh_token = 0
     app.help_visible = app.settings_visible = app.picker_visible = app.playlist_picker_visible = False
     app.input_mode = ""
     app.playlist_picker_item = None
@@ -205,6 +207,37 @@ def test_current_playlist_rename_preserves_selected_media(app):
     app.show_browse_state.assert_called_once_with(
         state, selected_key=selected.key, status_after_refresh="Renamed playlist to Renamed",
     )
+
+
+def test_playlist_rename_discards_inflight_detail_reload(app):
+    started, release = Event(), Event()
+
+    def reload():
+        started.set()
+        assert release.wait(5)
+        return SimpleNamespace(TYPE="playlist")
+
+    playlist = replace(media("Favorites", "playlist"), raw=SimpleNamespace(TYPE="playlist", reload=reload))
+    renamed = replace(playlist, title="Road Trip", raw=SimpleNamespace(TYPE="playlist"))
+    other = media("other")
+    app.browsing_stack = [BrowseState("Playlists", [playlist], source="playlists", total=1)]
+    app.detail_cache[other.key] = other
+    app.apply_media_details = Mock()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(PlexTuiApp.refresh_media_details.__wrapped__, app, playlist, 0)
+        try:
+            assert started.wait(3)
+            app.settings_visible = True
+            app.apply_playlist_rename(playlist, renamed)
+        finally:
+            release.set()
+        future.result(timeout=5)
+
+    assert app.current_browse_state().items == [renamed]
+    assert app.detail_cache == {other.key: other}
+    app.apply_media_details.assert_not_called()
+    app.show_browse_state.assert_not_called()
 
 
 @pytest.mark.parametrize("destination", ["other_playlist", "settings"])
