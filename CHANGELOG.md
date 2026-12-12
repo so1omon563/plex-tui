@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.18.0 - 2026-12-11
+
 - Browse Unwatched in movie libraries, with search and paging scoped to the active Plex profile's unwatched movies.
 - Keep the details pane in sync after a playlist is renamed.
 - Keep loaded pages, nearby focus, and other bulk selections when marking an item watched in Continue Watching.
