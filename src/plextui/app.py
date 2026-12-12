@@ -176,16 +176,21 @@ class BrowseState:
             return service.unwatched_page(self.selected_library, start, size, self.search_query)
         return service.search_page(self.search_query, self.selected_library, start, size)
 
-    def remove_unwatched_movie(self, key: str) -> None:
+    def remove_unwatched_movie(self, key: str, *, expected_revision: int | None = None) -> bool:
         # A search can find an item beyond the parent's loaded prefix. In
         # that case its total shrinks but the next page starts at the same row.
         remaining = [item for item in self.items if item.key != key]
         removed = len(self.items) - len(remaining)
+        # A newer page result may already count this removal. Without a row
+        # to remove, only adjust the total of the snapshot we started from.
+        if not removed and expected_revision is not None and self.page_revision != expected_revision:
+            return False
         self.items = remaining
         self.next_start = max(0, self.next_start - removed)
         if self.total is not None:
             self.total = max(self.next_start, self.total - max(1, removed))
         self.page_revision += 1
+        return True
 
     @property
     def has_more(self) -> bool:
@@ -4533,6 +4538,7 @@ class PlexTuiApp(App[None]):
         if not callable(method):
             self.call_browse_from_thread(state, token, self.set_status, "Selected item does not support watched state changes")
             return
+        parent_revision = parent.page_revision if parent is not None else None
         try:
             result = method()
             updated_raw = result or media.raw
@@ -4547,7 +4553,7 @@ class PlexTuiApp(App[None]):
                 pass
         updated_media = replace(media, raw=updated_raw)
         if target_watched and state is not None and state.unwatched_only:
-            self.call_from_thread(self.apply_unwatched_removal, media, state, token, parent)
+            self.call_from_thread(self.apply_unwatched_removal, media, state, token, parent, parent_revision)
             return
         self.call_browse_from_thread(state, token, self.apply_watched_state, updated_media, target_watched)
 
@@ -4564,7 +4570,8 @@ class PlexTuiApp(App[None]):
             parent.remove_unwatched_movie(key)
 
     def apply_unwatched_removal(
-        self, media: MediaItem, state: BrowseState, token: int, parent: BrowseState | None = None,
+        self, media: MediaItem, state: BrowseState, token: int, parent: BrowseState | None,
+        parent_revision: int | None,
     ) -> None:
         if not any(item.key == media.key for item in state.items):
             return
@@ -4584,7 +4591,9 @@ class PlexTuiApp(App[None]):
         self.detail_cache.pop(media.key, None)
         state.remove_unwatched_movie(media.key)
         if retained_parent and parent is not None:
-            parent.remove_unwatched_movie(media.key)
+            parent_changed = parent.remove_unwatched_movie(media.key, expected_revision=parent_revision)
+            if current is parent and not parent_changed:
+                return
         if not repaint or current is None:
             return
         selected_key = selected.key if selected is not None else None

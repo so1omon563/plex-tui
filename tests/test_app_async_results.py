@@ -347,6 +347,64 @@ def test_delayed_unwatched_search_mutation_updates_only_the_retained_parent(app,
     app.focus_media_browser.assert_not_called()
 
 
+@pytest.mark.parametrize("refresh_first", [False, True])
+def test_delayed_unwatched_search_removal_and_refresh_count_once(app, refresh_first):
+    watched, second, third, last = (media(key) for key in ("watched", "second", "third", "last"))
+    library = LibraryItem("Movies", "1", "movie", object())
+    parent = BrowseState("Unwatched", [watched, second], library, source="library:unwatched",
+                         next_start=2, total=4)
+    results = BrowseState("Results", [watched], library, source="unwatched_search", search=True,
+                          next_start=1, total=1)
+    app.browsing_stack = [parent, results]
+    app.config = replace(app.config, page_size=2)
+    app.service = SimpleNamespace(library_entry_page=Mock(
+        return_value=MediaPage([second, third], start=0, total=3),
+    ))
+
+    def refresh():
+        PlexTuiApp.refresh_current_browse_state.__wrapped__(app, second.key)
+
+    def leave_search():
+        app.invalidate_navigation_results()
+        app.browsing_stack.pop()
+        if refresh_first:
+            refresh()
+        app.show_browse_state.reset_mock()
+
+    # Plex has committed the mutation, but reloading the movie delays its callback.
+    watched.raw.markWatched = lambda: watched.raw
+    started, release = Event(), Event()
+
+    def delayed_reload():
+        started.set()
+        assert release.wait(5)
+        return watched.raw
+
+    watched.raw.reload = delayed_reload
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(PlexTuiApp.toggle_watched_state.__wrapped__,
+                             app, watched, results, app.navigation_token, parent)
+        try:
+            assert started.wait(3)
+            leave_search()
+        finally:
+            release.set()
+        future.result(timeout=5)
+
+    if refresh_first:
+        app.show_browse_state.assert_not_called()
+    else:
+        assert (parent.items, parent.next_start, parent.total) == ([second], 1, 3)
+        refresh()
+    assert (parent.items, parent.next_start, parent.total) == ([second, third], 2, 3)
+    assert parent.has_more
+    app.service.library_entry_page = Mock(return_value=MediaPage([last], start=2, total=3))
+    PlexTuiApp.load_more_media.__wrapped__(app)
+    app.service.library_entry_page.assert_called_once_with(library, "unwatched", 2, 2)
+    assert parent.items == [second, third, last]
+    assert not parent.has_more
+
+
 def test_unwatched_search_refresh_keeps_filter_and_updates_unloaded_parent_count(app):
     first, played, next_movie = media("first"), media("played"), media("next")
     library = LibraryItem("Movies", "1", "movie", object())
