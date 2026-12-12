@@ -1379,6 +1379,39 @@ def test_toggle_watched_refreshes_continue_watching_next_episode_when_raw_item_i
     asyncio.run(run_toggle_watched_continue_watching_refresh_resolves_hub_wrapper_check())
 
 
+def test_mark_watched_keeps_loaded_continue_watching_pages_and_bulk_selection():
+    asyncio.run(run_mark_watched_keeps_loaded_continue_watching_pages_check())
+
+
+async def run_mark_watched_keeps_loaded_continue_watching_pages_check():
+    items = [MediaItem(f"Movie {i}", "", "movie", str(i), True, WatchStateRaw(view_offset=1)) for i in range(9)]
+    watched = items[4]
+    remaining = [item for item in items if item is not watched]
+
+    class Service:
+        def continue_watching_page(self, start, size):
+            return MediaPage(remaining[start:start + size], start=start, total=len(remaining))
+
+    app = PlexTuiApp()
+    async with app.run_test() as pilot:
+        app.config = replace(app.config, page_size=3, auto_load_threshold=0)
+        app.service = Service()
+        state = BrowseState("Continue Watching", items[:6], source="continue_watching", next_start=6, total=9)
+        app.browsing_stack = [state]
+        app.bulk_selected_keys = {"3", "5"}
+        app.show_browse_state(state, selected_key=watched.key)
+        assert await wait_for_selected_title(app, pilot, watched.title) is watched
+
+        await pilot.press("w")
+        selected = await wait_for_selected_title(app, pilot, items[5].title, attempts=50)
+        assert watched.raw.mark_watched_calls == 1
+        current = app.current_browse_state()
+        assert current.items == remaining[:6]
+        assert (current.next_start, current.total, current.has_more) == (6, 8, True)
+        assert selected is items[5]
+        assert app.bulk_selected_keys == {"3", "5"}
+
+
 def test_playback_refresh_selects_next_continue_watching_episode():
     asyncio.run(run_playback_refresh_selects_next_continue_watching_episode_check())
 

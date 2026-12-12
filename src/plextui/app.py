@@ -1677,11 +1677,13 @@ class PlexTuiApp(App[None]):
 
     def call_browse_from_thread(
         self, state: BrowseState | None, token: int, callback: Callable[..., Any], *args: object,
+        page_revision: int | None = None,
     ) -> None:
         def apply() -> None:
             if (
                 self.current_browse_state() is state
                 and self.navigation_token == token
+                and (page_revision is None or (state is not None and state.page_revision == page_revision))
                 and not self.browse_overlay_visible()
             ):
                 callback(*args)
@@ -4576,24 +4578,35 @@ class PlexTuiApp(App[None]):
         if self.service is None:
             self.call_browse_from_thread(state, token, self.set_status, f"Marked {media.title} watched")
             return
+        page_revision = state.page_revision
+        # The service slices a complete Continue Watching snapshot, so fetch the loaded window once.
+        loaded_count = max(state.next_start, len(state.items), self.config.page_size)
         try:
-            page = self.service.continue_watching_page(0, self.config.page_size)
+            page = self.service.continue_watching_page(0, loaded_count)
         except Exception as exc:
-            self.call_browse_from_thread(state, token, self.show_error, f"failed to refresh Continue Watching: {exc}")
+            self.call_browse_from_thread(
+                state, token, self.show_error, f"failed to refresh Continue Watching: {exc}", page_revision=page_revision,
+            )
             return
-        self.call_browse_from_thread(state, token, self.apply_continue_watching_refresh, media.title, page)
-
-    def apply_continue_watching_refresh(self, title: str, page: MediaPage) -> None:
-        state = BrowseState(
-            "Continue Watching",
-            page.items,
-            source="continue_watching",
-            next_start=page.next_start,
-            total=page.total,
+        self.call_browse_from_thread(
+            state, token, self.apply_continue_watching_refresh, state, media, page, page_revision=page_revision,
         )
-        self.browsing_stack = [state]
-        status = f"Marked {title} watched"
-        self.show_browse_state(state, status_after_refresh=status)
+
+    def apply_continue_watching_refresh(self, state: BrowseState, media: MediaItem, page: MediaPage) -> None:
+        selected = self.selected_media()
+        selected_key = selected.key if selected is not None else media.key
+        target_key = selected_key
+        if selected_key == media.key:
+            target_key = continue_watching_playback_selection(media, page.items, selected_key)
+        if page.items and not any(item.key == target_key for item in page.items):
+            index = selected_media_index(state.items, selected_key)
+            target_key = page.items[min(index, len(page.items) - 1)].key
+        state.items = page.items
+        state.next_start = page.next_start
+        state.total = page.total
+        state.page_revision += 1
+        status = f"Marked {media.title} watched"
+        self.show_browse_state(state, selected_key=target_key, status_after_refresh=status)
         self.focus_media_browser()
         self.set_status(status)
 
