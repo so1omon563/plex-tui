@@ -1126,6 +1126,7 @@ def test_detail_artwork_callback_preserves_context_actions(monkeypatch, full_ite
     app = PlexTuiApp()
     app.config = AppConfig("http://plex", "token", "client-id")
     app.detail_refresh_token = 1
+    app.detail_cache_invalidated_at = {}
     app.browsing_stack = [state]
     app.selected_media = lambda: full_item
     app.call_from_thread = lambda callback, *args: callback(*args)
@@ -1173,6 +1174,7 @@ def test_detail_refresh_reuses_cached_reload():
     app = PlexTuiApp()
     app.config = AppConfig("http://plex", "token", "client-id", media_view="list")
     app.detail_cache = {}
+    app.detail_cache_invalidated_at = {}
     app.detail_refresh_token = 1
 
     class ReloadableRaw(Raw):
@@ -1375,6 +1377,39 @@ def test_toggle_watched_refreshes_continue_watching_next_episode():
 
 def test_toggle_watched_refreshes_continue_watching_next_episode_when_raw_item_is_hub_wrapper():
     asyncio.run(run_toggle_watched_continue_watching_refresh_resolves_hub_wrapper_check())
+
+
+def test_mark_watched_keeps_loaded_continue_watching_pages_and_bulk_selection():
+    asyncio.run(run_mark_watched_keeps_loaded_continue_watching_pages_check())
+
+
+async def run_mark_watched_keeps_loaded_continue_watching_pages_check():
+    items = [MediaItem(f"Movie {i}", "", "movie", str(i), True, WatchStateRaw(view_offset=1)) for i in range(9)]
+    watched = items[4]
+    remaining = [item for item in items if item is not watched]
+
+    class Service:
+        def continue_watching_page(self, start, size):
+            return MediaPage(remaining[start:start + size], start=start, total=len(remaining))
+
+    app = PlexTuiApp()
+    async with app.run_test() as pilot:
+        app.config = replace(app.config, page_size=3, auto_load_threshold=0)
+        app.service = Service()
+        state = BrowseState("Continue Watching", items[:6], source="continue_watching", next_start=6, total=9)
+        app.browsing_stack = [state]
+        app.bulk_selected_keys = {"3", "5"}
+        app.show_browse_state(state, selected_key=watched.key)
+        assert await wait_for_selected_title(app, pilot, watched.title) is watched
+
+        await pilot.press("w")
+        selected = await wait_for_selected_title(app, pilot, items[5].title, attempts=50)
+        assert watched.raw.mark_watched_calls == 1
+        current = app.current_browse_state()
+        assert current.items == remaining[:6]
+        assert (current.next_start, current.total, current.has_more) == (6, 8, True)
+        assert selected is items[5]
+        assert app.bulk_selected_keys == {"3", "5"}
 
 
 def test_playback_refresh_selects_next_continue_watching_episode():
@@ -5810,24 +5845,55 @@ async def run_bulk_remove_from_playlist_check():
 
 
 async def run_rename_playlist_check():
+    class ReloadablePlaylistRaw:
+        TYPE = "playlist"
+
+        def reload(self):
+            return self
+
     service = PlaylistService()
+    service.playlist = replace(service.playlist, raw=ReloadablePlaylistRaw())
+    other = MediaItem("Other playlist", "", "playlist", "playlist-2", False, Raw())
     app = PlexTuiApp()
     async with app.run_test() as pilot:
-        await pilot.pause(1.0)
-        app.config = AppConfig("http://plex", "token", "client-id")
+        app.config = AppConfig("http://plex", "token", "client-id", media_view="list")
         app.service = service
-        app.browsing_stack = [BrowseState("Playlists", [service.playlist], source="playlists", total=1)]
-        app.show_browse_state(app.browsing_stack[-1])
-        await pilot.pause(0.2)
+        playlist_key = service.playlist.key
+        state = BrowseState("Playlists", [service.playlist, other], source="playlists", total=2)
+        app.browsing_stack = [state]
+        app.show_browse_state(state)
+        app.focus_media_browser()
 
-        app.action_rename_playlist()
-        worker = app.save_playlist_rename_input("Road Trip")
-        assert worker is not None
+        for _ in range(80):
+            if playlist_key in app.detail_cache:
+                break
+            await pilot.pause(0.1)
+        assert app.detail_cache[playlist_key].title == "Favorites"
+        selected = await wait_for_selected_title(app, pilot, "Favorites")
+        assert selected is service.playlist
+
+        await pilot.press("e")
+        assert app.input_mode == "playlist_rename"
+        app.query_one("#search").value = "Road Trip"
+        await pilot.press("enter")
         status = await wait_for_status(app, pilot, "Renamed playlist to Road Trip")
 
         assert service.rename_calls == [("Favorites", "Road Trip")]
-        assert [item.title for item in app.browsing_stack[-1].items] == ["Road Trip"]
+        assert [item.title for item in state.items] == ["Road Trip", "Other playlist"]
         assert status == "Renamed playlist to Road Trip"
+
+        for _ in range(80):
+            cached = app.detail_cache.get(playlist_key)
+            if cached is not None and cached.title == "Road Trip":
+                break
+            await pilot.pause(0.1)
+        assert app.detail_cache[playlist_key].title == "Road Trip"
+        assert app.query_one("#detail-content").content.splitlines()[0] == "Road Trip"
+        await pilot.press("down")
+        assert (await wait_for_selected_title(app, pilot, "Other playlist")) is other
+        await pilot.press("up")
+        assert (await wait_for_selected_title(app, pilot, "Road Trip")) is service.playlist
+        assert app.query_one("#detail-content").content.splitlines()[0] == "Road Trip"
 
 
 async def run_delete_playlist_check():

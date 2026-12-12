@@ -794,6 +794,7 @@ class PlexTuiApp(App[None]):
     detail_refresh_timer: Timer | None
     detail_artwork_timer: Timer | None
     detail_cache: dict[str, MediaItem]
+    detail_cache_invalidated_at: dict[str, int]
     libraries: list[LibraryItem]
 
     def compose(self) -> ComposeResult:
@@ -854,6 +855,7 @@ class PlexTuiApp(App[None]):
         self.detail_refresh_timer = None
         self.detail_artwork_timer = None
         self.detail_cache = {}
+        self.detail_cache_invalidated_at = {}
         self.libraries = []
         self.config = default_config()
         config_error = ""
@@ -978,6 +980,7 @@ class PlexTuiApp(App[None]):
             self.config = config
             self.service = service
             self.detail_cache = {}
+            self.detail_cache_invalidated_at = {}
             self.libraries = libraries
             self.rendered_grid_artwork_cache = {}
             self.apply_config_theme()
@@ -1288,6 +1291,7 @@ class PlexTuiApp(App[None]):
             self.pending_profile_choice = None
             self.settings_visible = False
             self.detail_cache = {}
+            self.detail_cache_invalidated_at = {}
             self.set_status(f"Switched to {choice.title}. Reconnecting...")
             self.load_server()
 
@@ -1701,11 +1705,13 @@ class PlexTuiApp(App[None]):
 
     def call_browse_from_thread(
         self, state: BrowseState | None, token: int, callback: Callable[..., Any], *args: object,
+        page_revision: int | None = None,
     ) -> None:
         def apply() -> None:
             if (
                 self.current_browse_state() is state
                 and self.navigation_token == token
+                and (page_revision is None or (state is not None and state.page_revision == page_revision))
                 and not self.browse_overlay_visible()
             ):
                 callback(*args)
@@ -2453,10 +2459,11 @@ class PlexTuiApp(App[None]):
         if token != self.detail_refresh_token:
             write_performance_log("detail_refresh_skipped", started, f"title={item.title!r} reason=stale")
             return
-        cached_item = self.detail_cache.get(item.key)
+        cache = self.detail_cache
+        cached_item = cache.get(item.key)
         if cached_item is not None:
             write_performance_log("detail_cache_hit", started, f"title={item.title!r}")
-            self.call_from_thread(self.apply_media_details, cached_item, token)
+            self.call_from_thread(self.finish_media_detail_refresh, cached_item, token, cache, False)
             return
         if not hasattr(item.raw, "reload"):
             return
@@ -2472,10 +2479,18 @@ class PlexTuiApp(App[None]):
             )
         except Exception:
             return
-        self.detail_cache[item.key] = full_item
         write_performance_log("detail_reload", started, f"title={item.title!r}")
+        self.call_from_thread(self.finish_media_detail_refresh, full_item, token, cache, True)
 
-        self.call_from_thread(self.apply_media_details, full_item, token)
+    def finish_media_detail_refresh(
+        self, item: MediaItem, token: int, cache: dict[str, MediaItem], reloaded: bool,
+    ) -> None:
+        # Serialize cache writes and rename invalidation on the UI thread.
+        if cache is not self.detail_cache or token <= self.detail_cache_invalidated_at.get(item.key, -1):
+            return
+        if reloaded:
+            cache[item.key] = item
+        self.apply_media_details(item, token)
 
     def apply_media_details(self, full_item: MediaItem, token: int) -> None:
         details = media_details(full_item)
@@ -2587,7 +2602,10 @@ class PlexTuiApp(App[None]):
             return
 
         def update_artwork() -> None:
-            if token != self.detail_refresh_token:
+            if (
+                token != self.detail_refresh_token
+                or token <= self.detail_cache_invalidated_at.get(full_item.key, -1)
+            ):
                 return
             selected = self.selected_media()
             if selected is not None and selected.key == full_item.key:
@@ -3687,6 +3705,8 @@ class PlexTuiApp(App[None]):
             self.playlist_picker_item is not None and self.playlist_picker_item.key == old_playlist.key
         ):
             self.playlist_picker_item = None
+        self.detail_cache.pop(old_playlist.key, None)
+        self.detail_cache_invalidated_at[old_playlist.key] = self.detail_refresh_token
         self.replace_playlist_reference(old_playlist.key, renamed)
         if not affected or self.browse_overlay_visible():
             return
@@ -4646,24 +4666,35 @@ class PlexTuiApp(App[None]):
         if self.service is None:
             self.call_browse_from_thread(state, token, self.set_status, f"Marked {media.title} watched")
             return
+        page_revision = state.page_revision
+        # The service slices a complete Continue Watching snapshot, so fetch the loaded window once.
+        loaded_count = max(state.next_start, len(state.items), self.config.page_size)
         try:
-            page = self.service.continue_watching_page(0, self.config.page_size)
+            page = self.service.continue_watching_page(0, loaded_count)
         except Exception as exc:
-            self.call_browse_from_thread(state, token, self.show_error, f"failed to refresh Continue Watching: {exc}")
+            self.call_browse_from_thread(
+                state, token, self.show_error, f"failed to refresh Continue Watching: {exc}", page_revision=page_revision,
+            )
             return
-        self.call_browse_from_thread(state, token, self.apply_continue_watching_refresh, media.title, page)
-
-    def apply_continue_watching_refresh(self, title: str, page: MediaPage) -> None:
-        state = BrowseState(
-            "Continue Watching",
-            page.items,
-            source="continue_watching",
-            next_start=page.next_start,
-            total=page.total,
+        self.call_browse_from_thread(
+            state, token, self.apply_continue_watching_refresh, state, media, page, page_revision=page_revision,
         )
-        self.browsing_stack = [state]
-        status = f"Marked {title} watched"
-        self.show_browse_state(state, status_after_refresh=status)
+
+    def apply_continue_watching_refresh(self, state: BrowseState, media: MediaItem, page: MediaPage) -> None:
+        selected = self.selected_media()
+        selected_key = selected.key if selected is not None else media.key
+        target_key = selected_key
+        if selected_key == media.key:
+            target_key = continue_watching_playback_selection(media, page.items, selected_key)
+        if page.items and not any(item.key == target_key for item in page.items):
+            index = selected_media_index(state.items, selected_key)
+            target_key = page.items[min(index, len(page.items) - 1)].key
+        state.items = page.items
+        state.next_start = page.next_start
+        state.total = page.total
+        state.page_revision += 1
+        status = f"Marked {media.title} watched"
+        self.show_browse_state(state, selected_key=target_key, status_after_refresh=status)
         self.focus_media_browser()
         self.set_status(status)
 
