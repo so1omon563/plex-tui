@@ -49,7 +49,7 @@ from plextui.artwork import KittyImage
 from plextui.config import MAX_PAGE_SIZE, AppConfig
 from plextui.models import LibraryItem, MediaItem
 from plextui.player import MediaVersionChoice, PlayerError, StreamChoice
-from plextui.plex_service import MediaPage
+from plextui.plex_service import MediaPage, PlexService
 
 STARTUP_LOAD_SERVER = PlexTuiApp.load_server
 
@@ -2854,6 +2854,7 @@ async def run_library_menu_check():
             "Collections",
             "Playlists",
             "Categories",
+            "Unwatched",
         ]
         assert app.selected_library == library
         assert app.browsing_stack == []
@@ -2907,6 +2908,7 @@ async def run_sidebar_library_space_menu_check():
             "Collections",
             "Playlists",
             "Categories",
+            "Unwatched",
         ]
         assert app.selected_library == library
         assert app.browsing_stack == []
@@ -2935,6 +2937,7 @@ async def run_sidebar_library_selection_menu_default_check():
             "Collections",
             "Playlists",
             "Categories",
+            "Unwatched",
         ]
         assert app.selected_library == library
         assert app.browsing_stack == []
@@ -2965,6 +2968,7 @@ async def run_library_entry_back_to_menu_check():
             "Collections",
             "Playlists",
             "Categories",
+            "Unwatched",
         ]
         assert app.browsing_stack == []
 
@@ -3007,6 +3011,7 @@ async def run_library_submenu_keyboard_flow_check():
             "Collections",
             "Playlists",
             "Categories",
+            "Unwatched",
         ]
 
         await pilot.press("down")
@@ -3037,8 +3042,89 @@ async def run_library_submenu_keyboard_flow_check():
             "Collections",
             "Playlists",
             "Categories",
+            "Unwatched",
         ]
         assert app.browsing_stack == []
+
+
+def test_unwatched_movies_keyboard_flow():
+    asyncio.run(run_unwatched_movies_keyboard_flow())
+
+
+async def run_unwatched_movies_keyboard_flow():
+    class Page(list):
+        totalSize: int
+
+    class Section:
+        def search(self, query=None, *, unwatched, maxresults, container_start, container_size):
+            assert ready.wait(timeout=5)
+            assert unwatched and maxresults == container_size == 2
+            calls.append((query, container_start))
+            matches = [movie for movie in movies if not movie.isWatched() and (query or "") in movie.title.lower()]
+            page = Page(matches[container_start:container_start + container_size])
+            page.totalSize = len(matches)
+            return page
+
+    # Let the loading row mount before completing a fake network request.
+    ready = threading.Event()
+    calls = []
+    movies = []
+    for index, title in enumerate(["Alien", "Aliens", "Blade Runner", "Blade II", "Blade III", "Blade IV"]):
+        movie = WatchStateRaw(view_count=int(title == "Aliens"))
+        movie.title, movie.ratingKey = title, str(index)
+        movie.getStreamURL = lambda: None
+        movies.append(movie)
+    library = LibraryItem("Movies", "1", "movie", Section())
+    app = PlexTuiApp()
+    async with app.run_test() as pilot:
+        app.config = AppConfig("http://plex", "token", "client-id", page_size=2, auto_load_threshold=0)
+        app.service = object.__new__(PlexService)
+        app.populate_libraries([library], selected_library_key=library.key)
+        app.query_one("#libraries").focus()
+        await wait_for_sidebar_row(app, pilot, LibraryRow)
+        await pilot.pause()
+        await pilot.press("space")
+        await pilot.pause()
+        await pilot.press(*(["down"] * 6))
+        assert app.query_one("#media").highlighted_child.entry == "unwatched"
+        await pilot.press("enter")
+        await pilot.pause()
+        ready.set()
+        assert (await wait_for_selected_title(app, pilot, "Alien")).title == "Alien"
+        parent = app.current_browse_state()
+        assert parent.source == "library:unwatched"
+        assert [item.title for item in parent.items] == ["Alien", "Blade Runner"]
+        assert parent.total == 5
+
+        ready.clear()
+        await pilot.press("/", "b", "enter")
+        await pilot.pause()
+        ready.set()
+        assert (await wait_for_selected_title(app, pilot, "Blade Runner")).title == "Blade Runner"
+        search = app.current_browse_state()
+        assert search.search_query == "b" and search.total == 4
+        await pilot.press("w")
+        assert (await wait_for_selected_title(app, pilot, "Blade II")).title == "Blade II"
+        assert (search.next_start, search.total) == (1, 3)
+        assert (parent.next_start, parent.total) == (1, 4)
+        ready.clear()
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        ready.set()
+        assert (await wait_for_selected_title(app, pilot, "Blade III")).title == "Blade III"
+        assert calls[-1] == ("b", 1)
+        await pilot.press("escape")
+        assert (await wait_for_selected_title(app, pilot, "Alien")).title == "Alien"
+        assert app.current_browse_state() is parent
+        ready.clear()
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        ready.set()
+        assert (await wait_for_selected_title(app, pilot, "Blade II")).title == "Blade II"
+        assert calls[-1] == (None, 1)
+        await pilot.press("escape")
+        assert not app.browsing_stack
+        assert isinstance(app.query_one("#media").highlighted_child, LibraryMenuRow)
 
 
 async def run_initial_search_page_size_check():

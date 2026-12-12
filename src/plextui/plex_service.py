@@ -213,6 +213,8 @@ class PlexService:
     ) -> MediaPage:
         if entry == "library":
             return self.library_page(library, start, size)
+        if entry == "unwatched":
+            return self.unwatched_page(library, start, size)
         if entry == "recommended":
             raw_items = list(library.raw.hubs())
             return sliced_media_page([to_hub_media_item(item) for item in raw_items], start, size)
@@ -241,6 +243,16 @@ class PlexService:
         if entry == "categories":
             return sliced_media_page(category_items(library), start, size)
         raise ValueError(f"unknown library entry: {entry}")
+
+    def unwatched_page(
+        self, library: LibraryItem, start: int, size: int, query: str | None = None,
+    ) -> MediaPage:
+        if library.kind != "movie":
+            raise ValueError("Unwatched is only available in movie libraries")
+        raw_items = library.raw.search(
+            query, unwatched=True, maxresults=size, container_start=start, container_size=size,
+        )
+        return media_page_from_raw(raw_items, start)
 
     def playlists(self) -> list[MediaItem]:
         return [to_media_item(item) for item in self.server.playlists()]

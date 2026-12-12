@@ -277,6 +277,59 @@ def test_watched_refresh_respects_navigation_identity(app, destination, error):
         app.show_error.assert_not_called()
 
 
+@pytest.mark.parametrize("destination", ["same", "other_item", "settings", "new_library"])
+def test_unwatched_removal_preserves_current_selection_and_navigation(app, destination):
+    before, watched, after = media("before"), media("watched"), media("after")
+    watched.raw.markWatched = lambda: app.service.mark_watched()
+    library = LibraryItem("Movies", "1", "movie", object())
+    state = BrowseState("Unwatched", [before, watched, after], library, source="library:unwatched",
+                        next_start=3, total=4)
+    app.browsing_stack = [state]
+    app.selected_media = lambda: watched
+
+    def navigate():
+        if destination == "other_item":
+            app.selected_media = lambda: before
+        elif destination == "settings":
+            app.invalidate_navigation_results()
+            app.settings_visible = True
+        elif destination == "new_library":
+            app.invalidate_navigation_results()
+            app.browsing_stack = [replace(state)]
+
+    delayed_result(app, PlexTuiApp.toggle_watched_state, "mark_watched", watched.raw,
+                   navigate, watched, state, app.navigation_token)
+    current = app.current_browse_state()
+    if destination == "new_library":
+        assert current.items == [before, watched, after]
+    else:
+        assert current.items == [before, after]
+        assert (current.next_start, current.total, current.page_revision) == (2, 3, 1)
+    if destination in {"same", "other_item"}:
+        assert app.show_browse_state.call_args.kwargs["selected_key"] == (
+            after.key if destination == "same" else before.key
+        )
+    else:
+        app.show_browse_state.assert_not_called()
+    app.focus_media_browser.assert_not_called()
+
+
+def test_unwatched_search_refresh_keeps_filter_and_updates_unloaded_parent_count(app):
+    first, played, next_movie = media("first"), media("played"), media("next")
+    library = LibraryItem("Movies", "1", "movie", object())
+    parent = BrowseState("Unwatched", [first], library, source="library:unwatched", next_start=1, total=3)
+    results = BrowseState("Results", [played], library, source="unwatched_search", search=True,
+                          search_query="x", next_start=1, total=2)
+    app.browsing_stack = [parent, results]
+    app.config = replace(app.config, page_size=1)
+    app.service = SimpleNamespace(unwatched_page=Mock(return_value=MediaPage([next_movie], start=0, total=1)))
+    PlexTuiApp.refresh_current_browse_state.__wrapped__(app, played.key, played)
+    app.service.unwatched_page.assert_called_once_with(library, 0, 1, "x")
+    assert (parent.items, parent.next_start, parent.total) == ([first], 1, 2)
+    assert (results.items, results.total) == ([next_movie], 1)
+    app.show_browse_state.assert_called_once_with(results, selected_key=next_movie.key)
+
+
 def test_delayed_watched_mutation_does_not_refresh_a_new_view(app, monkeypatch):
     watched = media("watched")
     watched.raw.markWatched = lambda: app.service.mark_watched()

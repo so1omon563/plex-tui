@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
+import pytest
+
 from plextui.models import LibraryItem, MediaItem
 from plextui.plex_service import (
     EPG_PROVIDER_BASE,
@@ -362,6 +364,18 @@ def test_library_entry_page_fetches_supported_submenus():
     assert playlists.has_more
     assert [item.title for item in categories.items] == ["Sci-Fi"]
     assert categories.items[0].kind == "category"
+
+
+def test_unwatched_movies_are_filtered_by_plex_before_paging():
+    service = object.__new__(PlexService)
+    raw = RawLibrary()
+    library = LibraryItem("Movies", "1", "movie", raw)
+    page = service.library_entry_page(library, "unwatched", start=40, size=20)
+    assert raw.calls == [(None, {"unwatched": True, "maxresults": 20, "container_start": 40, "container_size": 20})]
+    assert (page.start, page.next_start, page.total) == (40, 41, 250)
+    with pytest.raises(ValueError, match="movie libraries"):
+        service.library_entry_page(LibraryItem("TV", "2", "show", raw), "unwatched")
+    assert len(raw.calls) == 1
 
 
 def test_category_children_page_preserves_library_search_pagination():

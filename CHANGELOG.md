@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Browse Unwatched in movie libraries, with search and paging scoped to the active Plex profile's unwatched movies.
+
 ## 0.17.37 - 2026-11-30
 
 - Preserve pagination in other views when a playlist deletion finishes in the background.

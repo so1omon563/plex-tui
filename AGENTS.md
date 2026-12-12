@@ -231,6 +231,9 @@ immediate parent instead of skipping a level.
 Current-view search must derive its backend and context from the active
 `BrowseState`; incomplete non-library sources must not fall back to a selected
 sidebar library.
+Unwatched is a movie-only library mode. Keep browsing, scoped search, paging,
+and refresh filtered by Plex before limiting results. Marking a movie watched
+must also update the retained Unwatched parent without skipping unloaded rows.
 Playlist rename results update references by playlist key, including retained
 parent views, without retargeting a different playlist or replacing an overlay.
 Playlist removals likewise update only states for the mutated playlist and
