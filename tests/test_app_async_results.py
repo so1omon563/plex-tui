@@ -314,6 +314,39 @@ def test_unwatched_removal_preserves_current_selection_and_navigation(app, desti
     app.focus_media_browser.assert_not_called()
 
 
+@pytest.mark.parametrize("destination", ["parent", "settings", "same_library_reopened"])
+def test_delayed_unwatched_search_mutation_updates_only_the_retained_parent(app, destination):
+    first, watched = media("first"), media("watched")
+    watched.raw.markWatched = lambda: app.service.mark_watched()
+    library = LibraryItem("Movies", "1", "movie", object())
+    parent = BrowseState("Unwatched", [first, watched], library, source="library:unwatched",
+                         next_start=2, total=3)
+    results = BrowseState("Results", [watched], library, source="unwatched_search", search=True,
+                          next_start=1, total=1)
+    replacement = replace(parent)
+    app.browsing_stack = [parent, results]
+
+    def navigate():
+        app.invalidate_navigation_results()
+        app.browsing_stack = [replacement if destination == "same_library_reopened" else parent]
+        app.settings_visible = destination == "settings"
+        app.selected_media = lambda: first
+
+    delayed_result(app, PlexTuiApp.toggle_watched_state, "mark_watched", watched.raw,
+                   navigate, watched, results, app.navigation_token, parent)
+    assert (replacement.items, replacement.next_start, replacement.total) == ([first, watched], 2, 3)
+    if destination == "same_library_reopened":
+        assert (parent.items, parent.next_start, parent.total) == ([first, watched], 2, 3)
+    else:
+        assert (parent.items, parent.next_start, parent.total, parent.page_revision) == ([first], 1, 2, 1)
+    if destination == "parent":
+        assert app.show_browse_state.call_args.args[0] is parent
+        assert app.show_browse_state.call_args.kwargs["selected_key"] == first.key
+    else:
+        app.show_browse_state.assert_not_called()
+    app.focus_media_browser.assert_not_called()
+
+
 def test_unwatched_search_refresh_keeps_filter_and_updates_unloaded_parent_count(app):
     first, played, next_movie = media("first"), media("played"), media("next")
     library = LibraryItem("Movies", "1", "movie", object())

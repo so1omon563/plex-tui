@@ -3051,7 +3051,11 @@ def test_unwatched_movies_keyboard_flow():
     asyncio.run(run_unwatched_movies_keyboard_flow())
 
 
-async def run_unwatched_movies_keyboard_flow():
+def test_unwatched_removal_finishes_after_leaving_search():
+    asyncio.run(run_unwatched_movies_keyboard_flow(leave_before_watched=True))
+
+
+async def run_unwatched_movies_keyboard_flow(leave_before_watched=False):
     class Page(list):
         totalSize: int
 
@@ -3103,6 +3107,39 @@ async def run_unwatched_movies_keyboard_flow():
         assert (await wait_for_selected_title(app, pilot, "Blade Runner")).title == "Blade Runner"
         search = app.current_browse_state()
         assert search.search_query == "b" and search.total == 4
+        if leave_before_watched:
+            started, finish = threading.Event(), threading.Event()
+            mark_watched = movies[2].markWatched
+
+            def delayed_mark_watched():
+                started.set()
+                assert finish.wait(timeout=5)
+                return mark_watched()
+
+            movies[2].markWatched = delayed_mark_watched
+            try:
+                await pilot.press("w")
+                assert await asyncio.to_thread(started.wait, 3)
+                await pilot.press("escape")
+                assert app.current_browse_state() is parent
+                assert (parent.next_start, parent.total) == (2, 5)
+            finally:
+                finish.set()
+            for _ in range(30):
+                if (parent.next_start, parent.total) == (1, 4):
+                    break
+                await pilot.pause(0.05)
+            assert (parent.next_start, parent.total) == (1, 4)
+            assert [item.title for item in parent.items] == ["Alien"]
+            assert (await wait_for_selected_title(app, pilot, "Alien")).title == "Alien"
+            ready.clear()
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            ready.set()
+            assert (await wait_for_selected_title(app, pilot, "Blade II")).title == "Blade II"
+            assert calls[-1] == (None, 1)
+            return
+
         await pilot.press("w")
         assert (await wait_for_selected_title(app, pilot, "Blade II")).title == "Blade II"
         assert (search.next_start, search.total) == (1, 3)

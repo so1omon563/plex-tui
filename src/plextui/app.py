@@ -4418,7 +4418,9 @@ class PlexTuiApp(App[None]):
         target_watched, _ = watched_state_action(media.raw)
         target = "watched" if target_watched else "unwatched"
         self.set_status(f"Marking {media.title} {target}...")
-        return self.toggle_watched_state(media, self.current_browse_state(), self.navigation_token)
+        state = self.current_browse_state()
+        parent = self.unwatched_search_parent(state) if state is not None else None
+        return self.toggle_watched_state(media, state, self.navigation_token, parent)
 
     def action_remove_continue_watching(self) -> None:
         media = self.selected_media()
@@ -4522,7 +4524,9 @@ class PlexTuiApp(App[None]):
         self.set_status(status)
 
     @work(thread=True, exclusive=True, group="watched")
-    def toggle_watched_state(self, media: MediaItem, state: BrowseState | None, token: int) -> None:
+    def toggle_watched_state(
+        self, media: MediaItem, state: BrowseState | None, token: int, parent: BrowseState | None = None,
+    ) -> None:
         if state is not None and state.source == "continue_watching":
             media = self.resolve_continue_watching_watched_media(media)
         target_watched, method = watched_state_action(media.raw)
@@ -4543,32 +4547,51 @@ class PlexTuiApp(App[None]):
                 pass
         updated_media = replace(media, raw=updated_raw)
         if target_watched and state is not None and state.unwatched_only:
-            self.call_from_thread(self.apply_unwatched_removal, media, state, token)
+            self.call_from_thread(self.apply_unwatched_removal, media, state, token, parent)
             return
         self.call_browse_from_thread(state, token, self.apply_watched_state, updated_media, target_watched)
 
-    def remove_from_unwatched_parent(self, state: BrowseState, key: str) -> None:
-        if state.search and len(self.browsing_stack) > 1:
+    def unwatched_search_parent(self, state: BrowseState) -> BrowseState | None:
+        if state.source == "unwatched_search" and len(self.browsing_stack) > 1:
             parent = self.browsing_stack[-2]
             if parent.source == "library:unwatched" and parent.selected_library is state.selected_library:
-                parent.remove_unwatched_movie(key)
+                return parent
+        return None
 
-    def apply_unwatched_removal(self, media: MediaItem, state: BrowseState, token: int) -> None:
-        if self.current_browse_state() is not state or not any(item.key == media.key for item in state.items):
+    def remove_from_unwatched_parent(self, state: BrowseState, key: str) -> None:
+        parent = self.unwatched_search_parent(state)
+        if parent is not None:
+            parent.remove_unwatched_movie(key)
+
+    def apply_unwatched_removal(
+        self, media: MediaItem, state: BrowseState, token: int, parent: BrowseState | None = None,
+    ) -> None:
+        if not any(item.key == media.key for item in state.items):
             return
-        self.detail_cache.pop(media.key, None)
-        repaint = self.navigation_token == token and not self.browse_overlay_visible()
+        current = self.current_browse_state()
+        retained_parent = parent is not None and any(view is parent for view in self.browsing_stack)
+        if current is not state and not retained_parent:
+            return
+
+        # The parent captured when the action started can survive an Escape
+        # even though the search result state no longer belongs to the stack.
+        repaint = not self.browse_overlay_visible() and (
+            (current is state and self.navigation_token == token)
+            or (retained_parent and current is parent and self.navigation_worker is None)
+        )
         selected = self.selected_media() if repaint else None
-        index = selected_media_index(state.items, media.key)
+        index = selected_media_index(current.items, media.key) if repaint and current is not None else 0
+        self.detail_cache.pop(media.key, None)
         state.remove_unwatched_movie(media.key)
-        self.remove_from_unwatched_parent(state, media.key)
-        if not repaint:
+        if retained_parent and parent is not None:
+            parent.remove_unwatched_movie(media.key)
+        if not repaint or current is None:
             return
         selected_key = selected.key if selected is not None else None
         if selected_key == media.key:
-            selected_key = state.items[min(index, len(state.items) - 1)].key if state.items else None
+            selected_key = current.items[min(index, len(current.items) - 1)].key if current.items else None
         status = f"Marked {media.title} watched"
-        self.show_browse_state(state, selected_key=selected_key, status_after_refresh=status)
+        self.show_browse_state(current, selected_key=selected_key, status_after_refresh=status)
         self.set_status(status)
 
     def resolve_continue_watching_watched_media(self, media: MediaItem) -> MediaItem:
