@@ -4925,12 +4925,13 @@ class PlexTuiApp(App[None]):
         if not any(item.key == media.key for item in state.items):
             return
         current = self.current_browse_state()
+        # Opening search retains the original Unwatched view below the results.
+        # Conversely, Escape can leave only the parent of a search result.
+        retained_origin = any(view is state for view in self.browsing_stack)
         retained_parent = parent is not None and any(view is parent for view in self.browsing_stack)
-        if current is not state and not retained_parent:
+        if not retained_origin and not retained_parent:
             return
 
-        # The parent captured when the action started can survive an Escape
-        # even though the search result state no longer belongs to the stack.
         repaint = not self.browse_overlay_visible() and (
             (current is state and self.navigation_token == token)
             or (retained_parent and current is parent and self.navigation_worker is None)
