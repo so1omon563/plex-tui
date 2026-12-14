@@ -255,6 +255,11 @@ reloads for that key without disturbing other cached items.
 Playlist removals likewise update only states for the mutated playlist and
 adjust counts for entries actually removed. Playlist mutations use a dedicated
 worker group so detail refreshes cannot cancel them.
+After a successful playlist rename, read the title from Plex by playlist
+identity without fetching membership. Playlist add/remove clears the mutated
+PlexAPI object's membership cache; open and refresh read current membership
+even when another retained object represents the same playlist.
+Do not use PlexAPI playlist objects as booleans; this loads membership.
 
 ## Testing Guidelines
 
