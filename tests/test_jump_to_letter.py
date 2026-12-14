@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from plexapi.library import FirstCharacter
-from textual.widgets import ListView
+from textual.widgets import ListItem, ListView
 
 from plextui.app import BrowseState, JumpToLetterScreen, MediaGrid, PlexTuiApp, can_search_locally
 from plextui.config import AppConfig
@@ -95,6 +95,13 @@ def test_type_letter_and_continue_paging_in_same_library(monkeypatch, view, kind
             i = offsets[letter]
             return self.library_page(library, max(0, i - 1), size), data[i].key
 
+        def library_previous_letter_page(self, library, offset, initial, size):
+            assert initial == data[offset].title[0]
+            previous = 100 if offset >= 140 else 0 if offset >= 100 else None
+            if previous is None:
+                return None
+            return self.library_page(library, max(0, previous - 1), size), data[previous].key
+
     async def choose(app, pilot, letter):
         await pilot.press("J")
         assert isinstance(app.screen, JumpToLetterScreen)
@@ -159,6 +166,17 @@ def test_type_letter_and_continue_paging_in_same_library(monkeypatch, view, kind
             assert calls[-1] == (119, 20)
             assert state.window_start == 119 and state.next_start == len(data)
             assert app.selected_media() in data[119:139]
+            await choose(app, pilot, "z")
+            await pilot.press("left_square_bracket")
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await pilot.pause()
+            assert app.selected_media() == data[100]
+            assert calls[-1] == (99, 20)
+            await pilot.press("left_square_bracket")
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await pilot.pause()
+            assert app.selected_media() == data[0]
+            assert calls[-1] == (0, 20)
             await choose(app, pilot, "a")
             assert app.selected_media() == data[0] and state.window_start == 0
             assert calls[-1] == (0, 20)
@@ -247,3 +265,135 @@ def test_real_plexapi_parser_uses_index_then_offset_with_fixture_responses(monke
     assert params["type"] == ["1"] and params["sort"] == ["movie.titleSort:asc"]
     assert headers["X-Plex-Container-Start"] == "1209"
     assert headers["X-Plex-Container-Size"] == "4"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_slow_jump_does_not_replace_refreshed_rows_or_status(monkeypatch, fails):
+    started, release = threading.Event(), threading.Event()
+    library = LibraryItem("Movies", "1", "movie", None)
+    first, late, fresh = movie(1, "Apple"), movie(2, "Summit"), movie(3, "Apricot")
+
+    class Service:
+        def library_letter_page(self, *args):
+            started.set()
+            assert release.wait(5)
+            if fails:
+                raise ValueError("Stale index")
+            return MediaPage([late], 1, 2), late.key
+
+        def library_entry_page(self, library, entry, start, size):
+            return MediaPage([first, fresh], 0, 3)
+
+    monkeypatch.setattr(PlexTuiApp, "load_server", lambda *_: None)
+    monkeypatch.setattr(PlexTuiApp, "schedule_media_detail_refresh", lambda *_: None)
+
+    async def run():
+        app = PlexTuiApp()
+        async with app.run_test(size=(120, 35)) as pilot:
+            app.config = AppConfig("http://plex.test", "token", "client", auto_load_threshold=0)
+            app.service = Service()
+            state = BrowseState("Movies", [first], library, source="library:library", next_start=1, total=2)
+            app.browsing_stack = [state]
+            app.show_browse_state(state)
+            app.focus_media_browser()
+            await pilot.pause()
+            try:
+                await pilot.press("J", "s")
+                assert await asyncio.to_thread(started.wait, 2)
+                await asyncio.wait_for(app.refresh_current_browse_state(selected_key=first.key).wait(), 3)
+                await pilot.pause()
+                assert state.items == [first, fresh] and app.selected_media() == first
+                status = str(app.query_one("#status").content)
+            finally:
+                release.set()
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await pilot.pause()
+            assert state.items == [first, fresh] and state.total == 3 and state.next_start == 2
+            assert app.selected_media() == first
+            assert str(app.query_one("#status").content) == status
+
+    asyncio.run(run())
+
+
+def test_live_tv_paging_finishes_guide_fetch_behind_help(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    first = MediaItem("First", "", "livetv", "first", True, SimpleNamespace(grid_key="first", guide_status="loading"))
+    second = MediaItem("Second", "", "livetv", "second", True, SimpleNamespace(grid_key="second"))
+
+    class Service:
+        guide_keys = []
+
+        def hosted_live_tv_page(self, *args, **kwargs):
+            started.set()
+            assert release.wait(5)
+            return MediaPage([second], 1, 3)
+
+        def enrich_hosted_live_tv_channels(self, items):
+            self.guide_keys.extend(item.key for item in items)
+            return []
+
+    monkeypatch.setattr(PlexTuiApp, "load_server", lambda *_: None)
+    monkeypatch.setattr(PlexTuiApp, "schedule_media_detail_refresh", lambda *_: None)
+
+    async def run():
+        app = PlexTuiApp()
+        async with app.run_test(size=(120, 35)) as pilot:
+            app.config = AppConfig("http://plex.test", "token", "client", auto_load_threshold=0)
+            app.service = Service()
+            state = BrowseState("Live TV", [first], source="livetv", next_start=1, total=3)
+            app.browsing_stack = [state]
+            app.show_browse_state(state)
+            app.focus_media_browser()
+            await pilot.pause()
+            worker = app.load_more_media(selected_key=first.key)
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                await asyncio.sleep(0.1)
+                app.action_show_help()
+                help_rows = app.query_one("#media", ListView)
+                for _ in range(50):
+                    await asyncio.sleep(0.02)
+                    help_row = help_rows.highlighted_child
+                    if type(help_row) is ListItem:
+                        break
+                else:
+                    pytest.fail("Help rows never appeared")
+            finally:
+                release.set()
+            await asyncio.wait_for(worker.wait(), 5)
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await asyncio.sleep(0.1)
+            assert app.service.guide_keys == ["second"]
+            assert app.help_visible and app.query_one("#media", ListView).highlighted_child is help_row
+            assert str(app.query_one("#status").content) == "Help"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert state.items[0].raw.guide_status == "loading"
+            assert state.items[1].raw.guide_status == "unavailable"
+            assert not app.help_visible
+
+    asyncio.run(run())
+
+
+def test_previous_letter_uses_index_for_truncated_group_and_numeric_bucket():
+    data = [raw_movie(i, f"{'1' if i < 2 else 'R' if i < 1202 else 'S'} {i:04}") for i in range(1205)]
+    calls = []
+
+    def fetch_index(*args, **kwargs):
+        calls.append("index")
+        return [SimpleNamespace(title=label, size=count) for label, count in [("#", 2), ("R", 1200), ("S", 3)]]
+
+    def fetch_page(container_start, container_size, **kwargs):
+        calls.append((container_start, container_size))
+        return PlexRows(data[container_start:container_start + container_size], len(data))
+
+    library = LibraryItem("Movies", "1", "movie", SimpleNamespace(fetchItems=fetch_index, all=fetch_page))
+    service = object.__new__(PlexService)
+    page, key = service.library_previous_letter_page(library, 1204, "S", 4)
+    assert page.start == 1 and key == "2"
+    page, key = service.library_previous_letter_page(library, 2, "R", 4)
+    assert page.start == 0 and key == "0"
+    assert service.library_previous_letter_page(library, 1, "1", 4) is None
+    assert calls == ["index", (1, 4), "index", (0, 4), "index"]
+    with pytest.raises(ValueError, match="no longer matches"):
+        service.library_previous_letter_page(library, 1201, "S", 4)

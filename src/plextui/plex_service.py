@@ -219,37 +219,67 @@ class PlexService:
         """Use Plex's small title index to seek into the normal unfiltered listing."""
         if library.kind not in TITLE_LIBRARY_TYPES or not re.fullmatch(r"[A-Z]", letter):
             raise ValueError("Jump to Letter requires a movie or TV library and an A–Z letter")
-        if not re.fullmatch(r"[0-9]+", library.key):
+        buckets, total = self._library_title_index(library)
+        if letter not in buckets:
+            return None
+        return self._library_title_boundary_page(library, letter, buckets[letter], total, size)
+
+    def library_previous_letter_page(
+        self, library: LibraryItem, offset: int, initial: str, size: int,
+    ) -> tuple[MediaPage, str] | None:
+        """Find the actual head of the section before the selected title."""
+        buckets, total = self._library_title_index(library)
+        current = title_index_bucket(initial)
+        previous = None
+        for label, start in buckets.items():
+            if start > offset:
+                break
+            if label == current:
+                next_start = next((value for value in buckets.values() if value > start), total)
+                if offset < next_start:
+                    if previous is None:
+                        return None
+                    return self._library_title_boundary_page(
+                        library, previous, buckets[previous], total, size,
+                    )
+                break
+            previous = label
+        raise ValueError("Plex's letter index no longer matches the library; try again")
+
+    def _library_title_index(self, library: LibraryItem) -> tuple[dict[str, int], int]:
+        if library.kind not in TITLE_LIBRARY_TYPES or not re.fullmatch(r"[0-9]+", library.key):
             raise ValueError("Invalid Plex library section")
         args = urlencode({"type": TITLE_LIBRARY_TYPES[library.kind], "sort": TITLE_LIBRARY_SORT})
-        buckets = library.raw.fetchItems(
+        rows = library.raw.fetchItems(
             f"/library/sections/{library.key}/firstCharacter?{args}", cls=FirstCharacter,
         )
         offset = 0
-        target = None
+        buckets: dict[str, int] = {}
         seen: set[str] = set()
-        for bucket in buckets:
+        for bucket in rows:
             label = str(getattr(bucket, "title", "") or "").upper()
             count = str(getattr(bucket, "size", ""))
             if not label or label in seen or not re.fullmatch(r"[0-9]+", count):
                 raise ValueError("Plex returned an inconsistent letter index")
             seen.add(label)
-            if label == letter and int(count) > 0:
-                target = offset
-            offset += int(count)
-        if target is None:
-            return None
+            if int(count) > 0:
+                buckets[label] = offset
+                offset += int(count)
+        return buckets, offset
 
+    def _library_title_boundary_page(
+        self, library: LibraryItem, letter: str, target: int, total: int, size: int,
+    ) -> tuple[MediaPage, str]:
         # Include one predecessor to check the boundary and allow moving up
         # right after the jump. Never request the intervening media pages.
         start = max(0, target - 1) if size > 1 else target
         page = self.library_page(library, start, size)
         index = target - start
         if (
-            page.total != offset
+            page.total != total
             or len(page.items) <= index
-            or title_index_initial(page.items[index]) != letter
-            or (index > 0 and title_index_initial(page.items[index - 1]) == letter)
+            or title_index_bucket(title_index_initial(page.items[index])) != letter
+            or (index > 0 and title_index_bucket(title_index_initial(page.items[index - 1])) == letter)
         ):
             raise ValueError("Plex's letter index no longer matches the library; try again")
         return page, page.items[index].key
@@ -642,6 +672,10 @@ class PlexService:
 def title_index_initial(item: MediaItem) -> str:
     title = getattr(item.raw, "titleSort", None) or item.title
     return next((character.upper() for character in normalize("NFKD", str(title)) if character.isalnum()), "")
+
+
+def title_index_bucket(initial: str) -> str:
+    return initial if initial.isalpha() else "#"
 
 
 def to_listing_media_item(raw: Any) -> MediaItem:

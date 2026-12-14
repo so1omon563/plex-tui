@@ -173,6 +173,8 @@ These refreshes use their own worker group so detail work cannot cancel them.
 Browse refreshes and page loads retain the state's page revision and discard
 late results or errors after another refresh, page load, or removal changes its
 membership or offsets. Metadata enrichment alone does not invalidate paging.
+Hosted Live TV channel enrichment must continue under browse overlays without
+repainting them or touching guide status for channels outside that request.
 Route hosted Live TV guide paging through `hosted_live_tv_guide_page` with the
 originating channel context; guide states must not fall through to libraries.
 Hosted Plex Live TV pages, categories, counts, and pagination must expose only
@@ -239,7 +241,9 @@ repainting an unrelated view or overlay. A delayed removal must preserve the
 total of a newer page snapshot when the movie is already absent.
 Jump to Letter is only for the unfiltered title-sorted movie and TV views.
 Use Plex's first-character counts and one bounded page, validating the returned
-letter boundary before replacing the browse window. Preserve absolute paging
+letter boundary before replacing the browse window. When the previous letter
+starts before the loaded window, seek its real start through the same index.
+Preserve absolute paging
 offsets on refresh and previous/next loads; a window starting after zero is
 not a complete source for local fuzzy search. Mapping title-listing rows must
 not trigger per-item reloads; Details and playback may still reload explicitly.

@@ -106,6 +106,7 @@ from .plex_service import (
     plex_web_movie_url,
     progress_bar,
     row_progress_marker,
+    title_index_initial,
     watched_state,
 )
 GRID_CARD_GAP = 2
@@ -2180,6 +2181,8 @@ class PlexTuiApp(App[None]):
             state.total = page.total
             state.page_revision += 1
             self.loading_more = False
+            if state.source == "livetv":
+                self.enrich_hosted_live_tv_channels(state, list(page_items))
             if self.browse_overlay_visible():
                 return
             self.suppress_auto_load = True
@@ -2197,7 +2200,6 @@ class PlexTuiApp(App[None]):
             self.focus_media_browser()
             if state.source == "livetv":
                 self.set_status(LIVE_TV_GUIDE_LOADING_STATUS)
-                self.enrich_hosted_live_tv_channels(state, list(page_items))
             else:
                 self.set_status(status)
 
@@ -2226,35 +2228,37 @@ class PlexTuiApp(App[None]):
             return
         self.call_from_thread(self.set_hosted_live_tv_enrichment_status, state, LIVE_TV_GUIDE_LOADING_STATUS)
         enriched = enrich(items)
-        self.call_from_thread(self.apply_hosted_live_tv_enrichment, state, enriched)
+        self.call_from_thread(self.apply_hosted_live_tv_enrichment, state, enriched, {item.key for item in items})
 
     def set_hosted_live_tv_enrichment_status(self, state: BrowseState, message: str) -> None:
-        if self.browsing_stack and self.browsing_stack[-1] is state and state.source == "livetv":
+        if (self.current_browse_state() is state and state.source == "livetv"
+                and not self.browse_overlay_visible()):
             self.set_status(message)
 
-    def apply_hosted_live_tv_enrichment(self, state: BrowseState, items: list[MediaItem]) -> None:
-        if not self.browsing_stack or self.browsing_stack[-1] is not state or state.source != "livetv":
+    def apply_hosted_live_tv_enrichment(
+        self, state: BrowseState, items: list[MediaItem], requested_keys: set[str],
+    ) -> None:
+        if self.current_browse_state() is not state or state.source != "livetv":
             return
         enriched_by_key = {item.key: item for item in items}
-        if not enriched_by_key:
-            state.items = live_tv_channels_with_guide_status(state.items, LIVE_TV_GUIDE_UNAVAILABLE)
-            self.show_browse_state(state)
-            self.set_status(LIVE_TV_GUIDE_UNAVAILABLE_STATUS)
-            return
-        selected = self.selected_media()
-        selected_key = selected.key if selected is not None else None
         updated = [
             live_tv_channel_with_guide_status(
                 enriched_by_key.get(item.key, item),
                 LIVE_TV_GUIDE_UNAVAILABLE,
-            )
+            ) if item.key in requested_keys else item
             for item in state.items
         ]
-        if updated == state.items:
+        changed = updated != state.items
+        if changed:
+            state.items = updated
+        if self.browse_overlay_visible():
+            return
+        if changed:
+            selected = self.selected_media()
+            self.show_browse_state(state, selected_key=selected.key if selected is not None else None)
+        if not enriched_by_key or not changed:
             self.set_status(LIVE_TV_GUIDE_UNAVAILABLE_STATUS)
             return
-        state.items = updated
-        self.show_browse_state(state, selected_key=selected_key)
         self.set_timer(
             0.05,
             lambda: self.set_hosted_live_tv_enrichment_status(state, LIVE_TV_GUIDE_LOADED_STATUS),
@@ -2858,30 +2862,41 @@ class PlexTuiApp(App[None]):
                 self.show_browse_state(state, selected_key=selected_key)
             if letter:
                 self.set_status(f"Finding {letter} in {state.title}...")
-                self.jump_to_letter(state, letter, selected_key)
+                self.jump_to_letter(state, letter, selected_key, state.page_revision)
 
         self.push_screen(JumpToLetterScreen(), callback=choose)
 
     @navigation_work
-    def jump_to_letter(self, state: BrowseState, letter: str, selected_key: str | None) -> None:
+    def jump_to_letter(
+        self, state: BrowseState, letter: str | None, selected_key: str | None, revision: int,
+        previous_from: tuple[int, str] | None = None,
+    ) -> None:
         service, library = self.service, state.selected_library
         if service is None or library is None:
             return
         try:
-            result = service.library_letter_page(library, letter, self.config.page_size)
+            if previous_from is not None:
+                offset, initial = previous_from
+                result = service.library_previous_letter_page(library, offset, initial, self.config.page_size)
+            elif letter is not None:
+                result = service.library_letter_page(library, letter, self.config.page_size)
+            else:
+                return
         except Exception:
             self.call_navigation_from_thread(
-                self.finish_title_jump, state, letter, selected_key, None, "Plex could not provide a matching letter index.",
+                self.finish_title_jump, state, letter, selected_key, revision, None,
+                "Plex could not provide a matching letter index.",
             )
             return
-        self.call_navigation_from_thread(self.finish_title_jump, state, letter, selected_key, result)
+        self.call_navigation_from_thread(self.finish_title_jump, state, letter, selected_key, revision, result)
 
     def finish_title_jump(
-        self, state: BrowseState, letter: str, selected_key: str | None,
+        self, state: BrowseState, letter: str | None, selected_key: str | None, revision: int,
         result: tuple[MediaPage, str] | None, error: str = "",
     ) -> None:
         if (
             self.current_browse_state() is not state
+            or state.page_revision != revision
             or self.search_return_state is state
             or self.browse_overlay_visible()
         ):
@@ -2890,7 +2905,8 @@ class PlexTuiApp(App[None]):
         if (current.key if current else None) != selected_key:
             return
         if result is None:
-            self.set_status(error or f"No titles starting with {letter} in {state.title}")
+            not_found = f"No titles starting with {letter} in {state.title}" if letter else "No more alphabet sections"
+            self.set_status(error or not_found)
             return
         page, key = result
         state.items = page.items
@@ -2900,7 +2916,7 @@ class PlexTuiApp(App[None]):
         state.page_revision += 1
         self.suppress_auto_load = True
         item = state.items[selected_media_index(state.items, key)]
-        status = f"Jumped to {letter}: {item.title}"
+        status = f"Jumped to {letter or alphabet_group_label(item)}: {item.title}"
         self.show_browse_state(state, selected_key=key, status_after_refresh=status)
         self.focus_media_browser()
         self.set_status(status)
@@ -2970,6 +2986,15 @@ class PlexTuiApp(App[None]):
         current_index = self.current_media_index(state)
         next_index = alphabet_jump_index(state.items, current_index, direction)
         write_alphabet_jump_log(state.items, current_index, direction, next_index)
+        if direction < 0 and state.supports_letter_jump and state.window_start and next_index in (None, 0):
+            # A section ending at the window boundary may start many pages earlier.
+            selected = state.items[current_index]
+            self.set_status(f"Finding the previous alphabet section in {state.title}...")
+            self.jump_to_letter(
+                state, None, selected.key, state.page_revision,
+                previous_from=(state.window_start + current_index, title_index_initial(selected)),
+            )
+            return
         if next_index is None:
             if direction > 0 and state.has_more:
                 selected = self.selected_media()

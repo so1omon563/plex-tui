@@ -219,7 +219,8 @@ selection, then use the same add/remove actions on the selected set.
 In the standard title-sorted Movies or TV library view, press `J` and type a
 letter to move straight to that part of the library; `Esc` closes the picker
 without moving. This is not a filter. Continue forward as usual or use
-`pageup` to load earlier titles; `[` and `]` still move by letter group.
+`pageup` to load earlier titles. `[` and `]` still move by letter group; `[`
+can find the start of a previous group outside the loaded page.
 The picker is not offered in filtered views such as Unwatched, Recently Added,
 or search results.
 
