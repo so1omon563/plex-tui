@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.20.4 - 2026-12-14
+
 - Keep Unwatched from skipping movies if you open search while marking a movie watched.
 - Jump directly to a letter in title-sorted movie and TV libraries without loading the preceding pages.
   A slow Page Up won't undo a newer selection or pane switch.
