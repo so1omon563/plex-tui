@@ -235,10 +235,11 @@ Current-view search must derive its backend and context from the active
 sidebar library.
 Unwatched is a movie-only library mode. Keep browsing, scoped search, paging,
 and refresh filtered by Plex before limiting results. Marking a movie watched
-must also update the original Unwatched parent by identity if it is still
-retained, even after leaving search, without skipping unloaded rows or
-repainting an unrelated view or overlay. A delayed removal must preserve the
-total of a newer page snapshot when the movie is already absent.
+must update the original Unwatched view by identity while it remains on the
+stack, whether the user enters or leaves search during the write. Preserve
+contiguous paging without repainting or refocusing another view or overlay.
+A delayed removal must preserve the total of a newer page snapshot when the
+movie is already absent.
 Jump to Letter is only for the unfiltered title-sorted movie and TV views.
 Use Plex's first-character counts and one bounded page, validating the returned
 letter boundary before replacing the browse window. When the previous letter
