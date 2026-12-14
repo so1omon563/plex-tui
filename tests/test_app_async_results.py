@@ -354,6 +354,32 @@ def test_unwatched_removal_preserves_current_selection_and_navigation(app, desti
     app.focus_media_browser.assert_not_called()
 
 
+def test_entering_search_after_unwatched_refresh_does_not_count_removal_twice(app):
+    watched, second, third = media("watched"), media("second"), media("third")
+    library = LibraryItem("Movies", "1", "movie", object())
+    parent = BrowseState("Unwatched", [watched, second], library, source="library:unwatched",
+                         next_start=2, total=4)
+    results = BrowseState("Results", [third], library, source="unwatched_search", search=True,
+                          next_start=1, total=1)
+    app.browsing_stack = [parent]
+    watched.raw.markWatched = lambda: watched.raw
+    watched.raw.reload = lambda: app.service.reload()
+
+    def refresh_then_search():
+        app.service.library_entry_page = Mock(return_value=MediaPage([second, third], start=0, total=3))
+        PlexTuiApp.refresh_current_browse_state.__wrapped__(app, second.key)
+        app.browsing_stack.append(results)
+        app.show_browse_state.reset_mock()
+        app.focus_media_browser.reset_mock()
+
+    delayed_result(app, PlexTuiApp.toggle_watched_state, "reload", watched.raw,
+                   refresh_then_search, watched, parent, app.navigation_token)
+    assert (parent.items, parent.next_start, parent.total, parent.page_revision) == ([second, third], 2, 3, 1)
+    assert app.current_browse_state() is results
+    app.show_browse_state.assert_not_called()
+    app.focus_media_browser.assert_not_called()
+
+
 @pytest.mark.parametrize("destination", ["parent", "settings", "same_library_reopened"])
 def test_delayed_unwatched_search_mutation_updates_only_the_retained_parent(app, destination):
     first, watched = media("first"), media("watched")

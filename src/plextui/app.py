@@ -30,6 +30,7 @@ from textual.message import Message
 from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.timer import Timer
+from textual.widget import Widget
 from textual.worker import Worker, get_current_worker
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
@@ -2056,7 +2057,7 @@ class PlexTuiApp(App[None]):
             target_index = len(state.items) - 1
         elif target_index < 0:
             if state.window_start:
-                self.load_earlier_title_page(state, target_index, state.page_revision)
+                self.request_earlier_title_page(state, target_index)
                 return
             target_index = 0
         target = state.items[target_index]
@@ -2927,15 +2928,24 @@ class PlexTuiApp(App[None]):
             return False
         target_index = grid.selected_index + direction * grid.page_size
         if target_index < 0 and state.window_start:
-            self.load_earlier_title_page(state, target_index, state.page_revision)
+            self.request_earlier_title_page(state, target_index)
             return True
         if target_index >= len(state.items) and state.has_more:
             self.load_more_media()
             return True
         return False
 
+    def request_earlier_title_page(self, state: BrowseState, target_index: int) -> None:
+        selected = self.selected_media()
+        self.load_earlier_title_page(
+            state, target_index, state.page_revision, selected.key if selected else None, self.focused,
+        )
+
     @navigation_work
-    def load_earlier_title_page(self, state: BrowseState, target_index: int, revision: int) -> None:
+    def load_earlier_title_page(
+        self, state: BrowseState, target_index: int, revision: int,
+        selected_key: str | None, focused: Widget | None,
+    ) -> None:
         service, library = self.service, state.selected_library
         if service is None or library is None or not state.window_start:
             return
@@ -2951,7 +2961,11 @@ class PlexTuiApp(App[None]):
                 self.current_browse_state() is not state
                 or state.page_revision != revision
                 or self.browse_overlay_visible()
+                or self.focused is not focused
             ):
+                return
+            current = self.selected_media()
+            if (current.key if current else None) != selected_key:
                 return
             if (
                 page is None or page.next_start != boundary or page.total != state.total
@@ -2965,7 +2979,6 @@ class PlexTuiApp(App[None]):
             target = state.items[max(0, len(page.items) + target_index)]
             self.suppress_auto_load = True
             self.show_browse_state(state, selected_key=target.key)
-            self.focus_media_browser()
 
         self.call_navigation_from_thread(apply)
 
@@ -4925,12 +4938,13 @@ class PlexTuiApp(App[None]):
         if not any(item.key == media.key for item in state.items):
             return
         current = self.current_browse_state()
+        # Opening search retains the original Unwatched view below the results.
+        # Conversely, Escape can leave only the parent of a search result.
+        retained_origin = any(view is state for view in self.browsing_stack)
         retained_parent = parent is not None and any(view is parent for view in self.browsing_stack)
-        if current is not state and not retained_parent:
+        if not retained_origin and not retained_parent:
             return
 
-        # The parent captured when the action started can survive an Escape
-        # even though the search result state no longer belongs to the stack.
         repaint = not self.browse_overlay_visible() and (
             (current is state and self.navigation_token == token)
             or (retained_parent and current is parent and self.navigation_worker is None)

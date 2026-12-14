@@ -3087,10 +3087,14 @@ def test_unwatched_movies_keyboard_flow():
 
 
 def test_unwatched_removal_finishes_after_leaving_search():
-    asyncio.run(run_unwatched_movies_keyboard_flow(leave_before_watched=True))
+    asyncio.run(run_unwatched_movies_keyboard_flow("leave_search"))
 
 
-async def run_unwatched_movies_keyboard_flow(leave_before_watched=False):
+def test_unwatched_removal_finishes_after_entering_search():
+    asyncio.run(run_unwatched_movies_keyboard_flow("enter_search"))
+
+
+async def run_unwatched_movies_keyboard_flow(watch_timing="in_search"):
     class Page(list):
         totalSize: int
 
@@ -3135,38 +3139,57 @@ async def run_unwatched_movies_keyboard_flow(leave_before_watched=False):
         assert [item.title for item in parent.items] == ["Alien", "Blade Runner"]
         assert parent.total == 5
 
-        ready.clear()
-        await pilot.press("/", "b", "enter")
-        await pilot.pause()
-        ready.set()
-        assert (await wait_for_selected_title(app, pilot, "Blade Runner")).title == "Blade Runner"
-        search = app.current_browse_state()
-        assert search.search_query == "b" and search.total == 4
-        if leave_before_watched:
+        async def search_blade():
+            ready.clear()
+            await pilot.press("/", "b", "enter")
+            await pilot.pause()
+            ready.set()
+            assert (await wait_for_selected_title(app, pilot, "Blade Runner")).title == "Blade Runner"
+            results = app.current_browse_state()
+            assert results.search_query == "b" and results.total == 4
+            return results
+
+        if watch_timing != "enter_search":
+            search = await search_blade()
+        if watch_timing != "in_search":
             started, finish = threading.Event(), threading.Event()
-            mark_watched = movies[2].markWatched
+            movie = movies[0] if watch_timing == "enter_search" else movies[2]
+            mark_watched = movie.markWatched
 
             def delayed_mark_watched():
                 started.set()
-                assert finish.wait(timeout=5)
+                assert finish.wait(timeout=10)
                 return mark_watched()
 
-            movies[2].markWatched = delayed_mark_watched
+            movie.markWatched = delayed_mark_watched
             try:
                 await pilot.press("w")
                 assert await asyncio.to_thread(started.wait, 3)
-                await pilot.press("escape")
-                assert app.current_browse_state() is parent
+                if watch_timing == "enter_search":
+                    search = await search_blade()
+                    row = app.query_one("#media").highlighted_child
+                    await pilot.press("l")
+                else:
+                    await pilot.press("escape")
+                    assert app.current_browse_state() is parent
                 assert (parent.next_start, parent.total) == (2, 5)
             finally:
                 finish.set()
-            for _ in range(30):
-                if (parent.next_start, parent.total) == (1, 4):
-                    break
-                await pilot.pause(0.05)
-            assert (parent.next_start, parent.total) == (1, 4)
-            assert [item.title for item in parent.items] == ["Alien"]
-            assert (await wait_for_selected_title(app, pilot, "Alien")).title == "Alien"
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await pilot.pause()
+            assert (parent.next_start, parent.total, parent.page_revision) == (1, 4, 1)
+            if watch_timing == "enter_search":
+                assert app.current_browse_state() is search
+                assert app.query_one("#media").highlighted_child is row
+                assert app.focused is app.query_one("#libraries")
+                assert (search.next_start, search.total, search.page_revision) == (2, 4, 0)
+                await pilot.press("escape")
+                assert app.current_browse_state() is parent
+                remaining = "Blade Runner"
+            else:
+                remaining = "Alien"
+            assert [item.title for item in parent.items] == [remaining]
+            assert (await wait_for_selected_title(app, pilot, remaining)).title == remaining
             ready.clear()
             await pilot.press("down", "enter")
             await pilot.pause()

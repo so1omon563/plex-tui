@@ -2,7 +2,9 @@
 
 ## Unreleased
 
+- Keep Unwatched from skipping movies if you open search while marking a movie watched.
 - Jump directly to a letter in title-sorted movie and TV libraries without loading the preceding pages.
+  A slow Page Up won't undo a newer selection or pane switch.
 - Open a selected server movie directly in Plex Web or copy its token-free link from Details, including over SSH.
 - Show the updated playlist name immediately after renaming it.
 - Keep removed playlist entries from reappearing when a playlist is reopened or refreshed.
