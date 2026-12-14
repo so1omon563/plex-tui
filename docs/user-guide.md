@@ -196,6 +196,8 @@ selection, then use the same add/remove actions on the selected set.
 | `,` | Show settings |
 | `escape` | Clear search, go back, or close current view |
 | `enter` | Open selected item |
+| `O` | Open selected server movie in Plex Web |
+| `Y` | Copy and show its Plex Web link |
 | `p` | Play selected item from the beginning |
 | `r` | Resume selected item from the saved Plex position |
 | `b` | Open the selected TV episode's season |
@@ -215,6 +217,13 @@ selection, then use the same add/remove actions on the selected set.
 
 Episode Details show the `b` and `B` TV context shortcuts when Plex reports
 season or show parent keys.
+
+Movie Details show `O` and `Y` when the movie belongs to the connected Plex
+server. The link opens the exact item in the browser using its own Plex session;
+it does not include the terminal app's token. Use Plex Web's Fix Match or Edit
+Details there, if your account has permission. Over SSH or when browser launch
+fails, `O` shows the URL instead. `Y` also shows the URL so it can be selected
+manually if your terminal blocks remote clipboard access.
 
 ## Artwork
 

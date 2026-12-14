@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 import json
+import re
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -895,6 +896,20 @@ def media_key(raw: Any) -> str:
             continue
         return str(value)
     return f"unkeyed:{id(raw)}"
+
+
+def plex_web_movie_url(item: MediaItem, server_identifier: str) -> str | None:
+    """Build a token-free Plex Web link for a movie on the active server."""
+    if item.kind != "movie" or not re.fullmatch(r"[A-Za-z0-9_-]+", server_identifier):
+        return None
+    server = getattr(item.raw, "_server", None)
+    if getattr(server, "machineIdentifier", None) != server_identifier or is_metadata_provider_server(server):
+        return None
+    rating_key = str(getattr(item.raw, "ratingKey", "") or "")
+    if not re.fullmatch(r"[0-9]+", rating_key):
+        return None
+    query = urlencode({"key": f"/library/metadata/{rating_key}"})
+    return f"https://app.plex.tv/desktop/#!/server/{server_identifier}/details?{query}"
 
 
 def episode_parent_key(raw: Any) -> str:

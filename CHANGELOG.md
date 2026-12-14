@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Open a selected server movie directly in Plex Web or copy its token-free link from Details, including over SSH.
+
 ## 0.18.0 - 2026-12-11
 
 - Browse Unwatched in movie libraries, with search and paging scoped to the active Plex profile's unwatched movies.
