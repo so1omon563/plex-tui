@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,7 +14,7 @@ import plextui.app as app_module
 from plextui.app import BrowseState, PlexTuiApp, PlexWebLinkScreen
 from plextui.config import AppConfig
 from plextui.models import MediaItem
-from plextui.plex_service import plex_web_movie_url
+from plextui.plex_service import MediaPage, plex_web_movie_url
 
 
 def movie(rating_key: int | str = 42, server_id: str = "server-A") -> MediaItem:
@@ -109,5 +110,95 @@ def test_movie_plex_web_keys(monkeypatch, mode):
             await pilot.pause()
             assert app.selected_media() == second
             assert app.browsing_stack == [state]
+
+    asyncio.run(run())
+
+
+def test_slow_browser_launch_does_not_block_navigation_or_show_stale_fallback(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    first, second = movie(42), movie(97)
+
+    def open_browser(url):
+        assert url == plex_web_movie_url(second, "server-A")
+        started.set()
+        release.wait(4)
+        return False
+
+    monkeypatch.setattr(app_module.webbrowser, "open", open_browser)
+    monkeypatch.setattr(app_module, "ssh_session_detected", lambda: False)
+    monkeypatch.setattr(PlexTuiApp, "load_server", lambda self: None)
+    monkeypatch.setattr(PlexTuiApp, "schedule_media_detail_refresh", lambda *_: None)
+
+    async def run():
+        app = PlexTuiApp()
+        async with app.run_test(size=(120, 35)) as pilot:
+            app.config = AppConfig("http://plex.test", "not-in-link", "client", media_view="list")
+            app.service = SimpleNamespace(server_identifier="server-A")
+            state = BrowseState("Movies", [first, second], source="library:1")
+            app.browsing_stack = [state]
+            app.show_browse_state(state, selected_key=second.key)
+            app.focus_media_browser()
+            await pilot.pause()
+            try:
+                await pilot.press("O")
+                assert await asyncio.to_thread(started.wait, 2)
+                assert not isinstance(app.screen, PlexWebLinkScreen)
+                await pilot.press("up")
+                assert app.selected_media() == first
+            finally:
+                release.set()
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await pilot.pause()
+            assert not isinstance(app.screen, PlexWebLinkScreen)
+            assert app.selected_media() == first
+
+    asyncio.run(run())
+
+
+def test_playback_refresh_waits_to_repaint_until_link_dialog_closes(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    original = movie()
+    fresh = replace(original, title="Refreshed movie")
+    monkeypatch.setattr(PlexTuiApp, "load_server", lambda self: None)
+    monkeypatch.setattr(PlexTuiApp, "schedule_media_detail_refresh", lambda *_: None)
+
+    class Service:
+        server_identifier = "server-A"
+
+        def continue_watching_page(self, start, size):
+            started.set()
+            assert release.wait(6)
+            return MediaPage([fresh], start=0, total=1)
+
+    async def run():
+        app = PlexTuiApp()
+        async with app.run_test(size=(120, 35)) as pilot:
+            app.config = AppConfig("http://plex.test", "not-in-link", "client", media_view="list")
+            app.service = Service()
+            state = BrowseState("Continue Watching", [original], source="continue_watching")
+            app.browsing_stack = [state]
+            app.show_browse_state(state)
+            app.focus_media_browser()
+            await pilot.pause()
+            worker = app.refresh_current_browse_state(selected_key=original.key)
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                await pilot.press("Y")
+                await pilot.pause()
+                dialog = app.screen
+                assert isinstance(dialog, PlexWebLinkScreen)
+                focus = app.focused
+                old_rows = list(app.query_one("#media").children)
+            finally:
+                release.set()
+            await asyncio.wait_for(worker.wait(), 5)
+            await pilot.pause()
+            assert state.items == [fresh]
+            assert app.screen is dialog
+            assert app.focused is focus
+            assert list(app.query_one("#media").children) == old_rows
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.selected_media() == fresh
 
     asyncio.run(run())

@@ -1727,6 +1727,11 @@ class PlexTuiApp(App[None]):
         return state.source if state is not None else ""
 
     def browse_overlay_visible(self) -> bool:
+        try:
+            if isinstance(self.screen, ModalScreen):
+                return True
+        except ScreenStackError:
+            pass
         return bool(getattr(self, "input_mode", "")) or any(getattr(self, name, False) for name in (
             "help_visible", "settings_visible", "picker_visible", "playlist_picker_visible",
         ))
@@ -4492,23 +4497,65 @@ class PlexTuiApp(App[None]):
         if not url:
             return
         if ssh_session_detected():
-            self.push_screen(PlexWebLinkScreen(url, "SSH session: open this link on your local device."))
+            self.show_plex_web_link(url, "SSH session: open this link on your local device.")
             return
+        self.launch_plex_web_browser(url, self.current_browse_state(), self.navigation_token)
+
+    @work(thread=True, exclusive=True, group="plex-web-launch")
+    def launch_plex_web_browser(self, url: str, state: BrowseState | None, token: int) -> None:
+        worker = get_current_worker()
         try:
             opened = webbrowser.open(url)
         except (OSError, webbrowser.Error):
             opened = False
-        if opened:
-            self.set_status("Opened selected movie in Plex Web")
-        else:
-            self.push_screen(PlexWebLinkScreen(url, "Could not open a browser. Open this link manually."))
+
+        def finish() -> None:
+            if (
+                worker.is_cancelled
+                or self.current_browse_state() is not state
+                or self.navigation_token != token
+                or self.browse_overlay_visible()
+            ):
+                return
+            movie = self.selected_media()
+            if movie is None or self.selected_movie_web_url(movie) != url:
+                return
+            if opened:
+                self.set_status("Opened selected movie in Plex Web")
+            else:
+                self.show_plex_web_link(url, "Could not open a browser. Open this link manually.")
+
+        self.call_from_thread(finish)
+
+    def show_plex_web_link(self, url: str, message: str) -> None:
+        self.invalidate_navigation_results()
+        state = self.current_browse_state()
+        revision = state.page_revision if state is not None else None
+        token = self.navigation_token
+        selected = self.selected_media()
+        selected_key = selected.key if selected else None
+        selected_index = selected_media_index(state.items, selected_key) if state is not None else 0
+
+        def restore_browser(_: None) -> None:
+            if (
+                state is None
+                or self.current_browse_state() is not state
+                or state.page_revision == revision
+                or self.navigation_token != token
+                or self.browse_overlay_visible()
+            ):
+                return
+            target = selected_key
+            if state.items and not any(item.key == target for item in state.items):
+                target = state.items[min(selected_index, len(state.items) - 1)].key
+            self.show_browse_state(state, selected_key=target)
+
+        self.push_screen(PlexWebLinkScreen(url, message), callback=restore_browser)
 
     def action_copy_plex_web_link(self) -> None:
         url = self.movie_web_url_for_action()
         if url:
-            self.push_screen(PlexWebLinkScreen(
-                url, "Copy sent to terminal. If clipboard access is blocked, select the link below."
-            ))
+            self.show_plex_web_link(url, "Copy sent to terminal. If clipboard access is blocked, select the link below.")
             self.copy_to_clipboard(url)
 
     def action_play_optimized(self) -> None:
