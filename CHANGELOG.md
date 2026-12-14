@@ -4,6 +4,8 @@
 
 - Jump directly to a letter in title-sorted movie and TV libraries without loading the preceding pages.
 - Open a selected server movie directly in Plex Web or copy its token-free link from Details, including over SSH.
+- Show the updated playlist name immediately after renaming it.
+- Keep removed playlist entries from reappearing when a playlist is reopened or refreshed.
 
 ## 0.18.0 - 2026-12-11
 

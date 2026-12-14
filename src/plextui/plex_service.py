@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
+from functools import cached_property
 import json
 import re
 import time
@@ -14,6 +15,7 @@ from typing import Any
 from plexapi.base import PlexPartialObject
 from plexapi.library import FirstCharacter
 from plexapi.myplex import MyPlexAccount
+from plexapi.playlist import Playlist
 from plexapi.server import PlexServer
 
 from .config import AppConfig, config_path
@@ -342,19 +344,33 @@ class PlexService:
         return to_media_item(playlist)
 
     def add_items_to_playlist(self, playlist: MediaItem, items: list[MediaItem]) -> MediaItem:
-        result = playlist.raw.addItems([item.raw for item in items])
-        return to_media_item(result or playlist.raw)
+        raw = playlist.raw
+        try:
+            result = raw.addItems([item.raw for item in items])
+        finally:
+            # PlexAPI can make more than one write during a bulk mutation.
+            invalidate_playlist_membership(raw)
+        return to_media_item(raw if result is None else result)
 
     def remove_items_from_playlist(self, playlist: MediaItem, items: list[MediaItem]) -> MediaItem:
-        result = playlist.raw.removeItems([item.raw for item in items])
-        return to_media_item(result or playlist.raw)
+        raw = playlist.raw
+        try:
+            result = raw.removeItems([item.raw for item in items])
+        finally:
+            invalidate_playlist_membership(raw)
+        return to_media_item(raw if result is None else result)
 
     def rename_playlist(self, playlist: MediaItem, title: str) -> MediaItem:
-        edit = getattr(playlist.raw, "_edit", None)
+        raw = playlist.raw
+        edit = getattr(raw, "_edit", None)
         if not callable(edit):
             raise AttributeError("playlist does not support rename")
         result = edit(title=title)
-        return to_media_item(result or playlist.raw)
+        if isinstance(raw, Playlist):
+            # PlexAPI's edit returns the original object with its old title.
+            # Read the exact playlist endpoint, not the numeric library key.
+            return to_listing_media_item(raw.fetchItem(raw.key, cls=Playlist))
+        return to_media_item(raw if result is None else result)
 
     def delete_playlist(self, playlist: MediaItem) -> None:
         delete = getattr(playlist.raw, "delete", None)
@@ -627,6 +643,11 @@ class PlexService:
         raw = item.raw
         if isinstance(raw, CategoryRef):
             return self.category_page(raw, start, size)
+        if isinstance(raw, Playlist):
+            # Opening and refreshing may reuse an older representation of the playlist
+            # than the one mutated by the picker. Always read current membership.
+            invalidate_playlist_membership(raw)
+            return fully_loaded_media_page([to_media_item(child) for child in raw.items()], start)
         if item.playable and is_online_metadata(raw):
             return MediaPage(items=[], start=start, total=start)
         editions = movie_edition_items(raw)
@@ -667,6 +688,17 @@ class PlexService:
             **filters,
         )
         return media_page_from_raw(raw_items, start)
+
+
+def invalidate_playlist_membership(raw: Any) -> None:
+    if not isinstance(raw, Playlist):
+        return
+    # PlexAPI 4.15 uses a None sentinel; newer versions use a cached property.
+    # Drop only this object's membership without fetching it or reloading metadata.
+    if isinstance(getattr(type(raw), "_items", None), cached_property):
+        vars(raw).pop("_items", None)
+    else:
+        raw._items = None
 
 
 def title_index_initial(item: MediaItem) -> str:
