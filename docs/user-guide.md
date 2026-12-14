@@ -192,6 +192,7 @@ selection, then use the same add/remove actions on the selected set.
 | `d` | Focus details directly |
 | `space` | Run the alternate action for a selected library |
 | `v` | Toggle list/grid view |
+| `J` | Open Jump to Letter in a title-sorted movie or TV library |
 | `pageup` / `pagedown` | Move one page in grid view |
 | `,` | Show settings |
 | `escape` | Clear search, go back, or close current view |
@@ -214,6 +215,14 @@ selection, then use the same add/remove actions on the selected set.
 | `e` / `D` | Rename / delete selected or open playlist |
 | `a` / `s` | Choose audio / subtitle preference |
 | `A` / `S` | Clear audio preference / cycle subtitle mode |
+
+In the standard title-sorted Movies or TV library view, press `J` and type a
+letter to move straight to that part of the library; `Esc` closes the picker
+without moving. This is not a filter. Continue forward as usual or use
+`pageup` to load earlier titles. `[` and `]` still move by letter group; `[`
+can find the start of a previous group outside the loaded page.
+The picker is not offered in filtered views such as Unwatched, Recently Added,
+or search results.
 
 Episode Details show the `b` and `B` TV context shortcuts when Plex reports
 season or show parent keys.

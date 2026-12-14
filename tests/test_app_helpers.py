@@ -2170,6 +2170,8 @@ def test_footer_shows_core_bindings_and_help_keeps_full_reference():
     assert hidden_keys_by_action["remove_continue_watching"] == {"backspace", "delete"}
     assert hidden_keys_by_action["add_to_playlist"] == {"P"}
     assert hidden_keys_by_action["play_optimized"] == {"o"}
+    assert hidden_keys_by_action["show_jump_to_letter"] == {"J"}
+    assert "J: jump directly to a letter" in rendered
     assert hidden_keys_by_action["toggle_bulk_selection"] == {"u"}
     assert hidden_keys_by_action["rename_playlist"] == {"e"}
     assert hidden_keys_by_action["delete_playlist"] == {"D"}

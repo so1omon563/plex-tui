@@ -6,15 +6,22 @@ from datetime import date, datetime, timezone
 import json
 import re
 import time
+from unicodedata import normalize
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 from typing import Any
 
+from plexapi.base import PlexPartialObject
+from plexapi.library import FirstCharacter
 from plexapi.myplex import MyPlexAccount
 from plexapi.server import PlexServer
 
 from .config import AppConfig, config_path
 from .models import LibraryItem, MediaDetails, MediaItem
+
+
+TITLE_LIBRARY_TYPES = {"movie": 1, "show": 2}
+TITLE_LIBRARY_SORT = "titleSort:asc"
 
 
 PLAYABLE_TYPES = {"movie", "episode", "track", "clip", "livetv"}
@@ -202,8 +209,80 @@ class PlexService:
         ]
 
     def library_page(self, library: LibraryItem, start: int = 0, size: int = DEFAULT_PAGE_SIZE) -> MediaPage:
-        raw_items = library.raw.all(maxresults=size, container_start=start, container_size=size)
-        return media_page_from_raw(raw_items, start)
+        sorting = {"sort": TITLE_LIBRARY_SORT} if library.kind in TITLE_LIBRARY_TYPES else {}
+        raw_items = library.raw.all(maxresults=size, container_start=start, container_size=size, **sorting)
+        return media_page_from_raw(raw_items, start, listing_only=bool(sorting))
+
+    def library_letter_page(
+        self, library: LibraryItem, letter: str, size: int,
+    ) -> tuple[MediaPage, str] | None:
+        """Use Plex's small title index to seek into the normal unfiltered listing."""
+        if library.kind not in TITLE_LIBRARY_TYPES or not re.fullmatch(r"[A-Z]", letter):
+            raise ValueError("Jump to Letter requires a movie or TV library and an A–Z letter")
+        buckets, total = self._library_title_index(library)
+        if letter not in buckets:
+            return None
+        return self._library_title_boundary_page(library, letter, buckets[letter], total, size)
+
+    def library_previous_letter_page(
+        self, library: LibraryItem, offset: int, initial: str, size: int,
+    ) -> tuple[MediaPage, str] | None:
+        """Find the actual head of the section before the selected title."""
+        buckets, total = self._library_title_index(library)
+        current = title_index_bucket(initial)
+        previous = None
+        for label, start in buckets.items():
+            if start > offset:
+                break
+            if label == current:
+                next_start = next((value for value in buckets.values() if value > start), total)
+                if offset < next_start:
+                    if previous is None:
+                        return None
+                    return self._library_title_boundary_page(
+                        library, previous, buckets[previous], total, size,
+                    )
+                break
+            previous = label
+        raise ValueError("Plex's letter index no longer matches the library; try again")
+
+    def _library_title_index(self, library: LibraryItem) -> tuple[dict[str, int], int]:
+        if library.kind not in TITLE_LIBRARY_TYPES or not re.fullmatch(r"[0-9]+", library.key):
+            raise ValueError("Invalid Plex library section")
+        args = urlencode({"type": TITLE_LIBRARY_TYPES[library.kind], "sort": TITLE_LIBRARY_SORT})
+        rows = library.raw.fetchItems(
+            f"/library/sections/{library.key}/firstCharacter?{args}", cls=FirstCharacter,
+        )
+        offset = 0
+        buckets: dict[str, int] = {}
+        seen: set[str] = set()
+        for bucket in rows:
+            label = str(getattr(bucket, "title", "") or "").upper()
+            count = str(getattr(bucket, "size", ""))
+            if not label or label in seen or not re.fullmatch(r"[0-9]+", count):
+                raise ValueError("Plex returned an inconsistent letter index")
+            seen.add(label)
+            if int(count) > 0:
+                buckets[label] = offset
+                offset += int(count)
+        return buckets, offset
+
+    def _library_title_boundary_page(
+        self, library: LibraryItem, letter: str, target: int, total: int, size: int,
+    ) -> tuple[MediaPage, str]:
+        # Include one predecessor to check the boundary and allow moving up
+        # right after the jump. Never request the intervening media pages.
+        start = max(0, target - 1) if size > 1 else target
+        page = self.library_page(library, start, size)
+        index = target - start
+        if (
+            page.total != total
+            or len(page.items) <= index
+            or title_index_bucket(title_index_initial(page.items[index])) != letter
+            or (index > 0 and title_index_bucket(title_index_initial(page.items[index - 1])) == letter)
+        ):
+            raise ValueError("Plex's letter index no longer matches the library; try again")
+        return page, page.items[index].key
 
     def library_entry_page(
         self,
@@ -590,8 +669,33 @@ class PlexService:
         return media_page_from_raw(raw_items, start)
 
 
-def media_page_from_raw(raw_items: Iterable[Any], start: int) -> MediaPage:
-    items = [to_media_item(item) for item in raw_items]
+def title_index_initial(item: MediaItem) -> str:
+    title = getattr(item.raw, "titleSort", None) or item.title
+    return next((character.upper() for character in normalize("NFKD", str(title)) if character.isalnum()), "")
+
+
+def title_index_bucket(initial: str) -> str:
+    return initial if initial.isalpha() else "#"
+
+
+def to_listing_media_item(raw: Any) -> MediaItem:
+    # Missing optional fields on Plex objects can trigger a request per result.
+    # These are fresh listing objects; keep their normal reload behavior after mapping.
+    if not isinstance(raw, PlexPartialObject):
+        return to_media_item(raw)
+    auto_reload = raw._autoReload
+    raw._autoReload = False
+    try:
+        return to_media_item(raw)
+    finally:
+        raw._autoReload = auto_reload
+
+
+def media_page_from_raw(raw_items: Iterable[Any], start: int, *, listing_only: bool = False) -> MediaPage:
+    items = [
+        to_listing_media_item(item) if listing_only else to_media_item(item)
+        for item in raw_items
+    ]
     total = getattr(raw_items, "totalSize", None)
     if total is None:
         total = start + len(items)

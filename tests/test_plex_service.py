@@ -323,7 +323,7 @@ def test_library_page_fetches_single_plex_page():
     page = service.library_page(library, start=100, size=50)
 
     assert raw_library.calls == [
-        {"maxresults": 50, "container_start": 100, "container_size": 50}
+        {"maxresults": 50, "container_start": 100, "container_size": 50, "sort": "titleSort:asc"}
     ]
     assert len(page.items) == 1
     assert page.start == 100

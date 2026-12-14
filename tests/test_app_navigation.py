@@ -2464,7 +2464,7 @@ async def run_on_plex_live_enrichment_repaints_channel_rows_check():
         app.set_hosted_live_tv_enrichment_status(state, LIVE_TV_GUIDE_LOADING_STATUS)
         assert app.query_one("#status").content == LIVE_TV_GUIDE_LOADING_STATUS
 
-        app.apply_hosted_live_tv_enrichment(state, [enriched])
+        app.apply_hosted_live_tv_enrichment(state, [enriched], {enriched.key})
         await pilot.pause(0.2)
 
         row = app.query_one("#media").highlighted_child
