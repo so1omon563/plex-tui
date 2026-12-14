@@ -122,6 +122,7 @@ def test_type_letter_and_continue_paging_in_same_library(monkeypatch, view, kind
             assert calls == [(99, 20)]
             assert app.current_browse_state() is state and state.window_start == 99
             assert isinstance(app.focused, (MediaGrid if view == "grid" else ListView))
+            assert "Library: J jumps to a letter" in app.media_detail_actions(data[100])
 
             await choose(app, pilot, "x")
             assert app.selected_media() == data[100]

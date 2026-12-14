@@ -806,7 +806,7 @@ class PlexTuiApp(App[None]):
         Binding("m", "focus_media", "Focus media list", show=False),
         Binding("d", "focus_details", "Focus details", show=False),
         Binding("v", "toggle_media_view", "View"),
-        Binding("J", "show_jump_to_letter", "Jump to Letter"),
+        Binding("J", "show_jump_to_letter", "Jump to Letter", show=False),
         Binding(
             "left_square_bracket",
             "jump_alpha_previous",
@@ -2523,7 +2523,10 @@ class PlexTuiApp(App[None]):
         return plex_web_movie_url(item, getattr(self.service, "server_identifier", ""))
 
     def media_detail_actions(self, item: MediaItem) -> tuple[str, ...]:
-        actions = current_detail_actions(self.current_browse_state(), item)
+        state = self.current_browse_state()
+        actions = current_detail_actions(state, item)
+        if state is not None and state.supports_letter_jump:
+            actions = (*actions, "Library: J jumps to a letter")
         if self.selected_movie_web_url(item):
             return (*actions, "Plex Web: O opens / Y copies link")
         return actions
