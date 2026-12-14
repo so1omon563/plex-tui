@@ -237,6 +237,12 @@ must also update the original Unwatched parent by identity if it is still
 retained, even after leaving search, without skipping unloaded rows or
 repainting an unrelated view or overlay. A delayed removal must preserve the
 total of a newer page snapshot when the movie is already absent.
+Jump to Letter is only for the unfiltered title-sorted movie and TV views.
+Use Plex's first-character counts and one bounded page, validating the returned
+letter boundary before replacing the browse window. Preserve absolute paging
+offsets on refresh and previous/next loads; a window starting after zero is
+not a complete source for local fuzzy search. Mapping title-listing rows must
+not trigger per-item reloads; Details and playback may still reload explicitly.
 Playlist rename results update references by playlist key, including retained
 parent views, without retargeting a different playlist or replacing an overlay.
 Invalidate cached details only for the renamed playlist and discard stale

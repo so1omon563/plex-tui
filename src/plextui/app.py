@@ -95,6 +95,7 @@ from .player import (
 from .plex_service import (
     MediaPage,
     PlexService,
+    TITLE_LIBRARY_TYPES,
     availability_urls,
     episode_parent_key,
     episode_show_parent_key,
@@ -167,6 +168,16 @@ class BrowseState:
     discover_media_type: str = "movies_shows"
     guide_date: date | None = None
     page_revision: int = 0
+    window_start: int = 0
+
+    @property
+    def supports_letter_jump(self) -> bool:
+        return (
+            self.source == "library:library"
+            and not self.search
+            and self.selected_library is not None
+            and self.selected_library.kind in TITLE_LIBRARY_TYPES
+        )
 
     @property
     def unwatched_only(self) -> bool:
@@ -465,10 +476,12 @@ class MediaGrid(Static):
             self.move_selection(self.columns)
             event.stop()
         elif event.key in {"pageup", "page_up"}:
-            self.move_selection(-self.page_size)
+            if not self.app.page_title_grid(-1, self):
+                self.move_selection(-self.page_size)
             event.stop()
         elif event.key in {"pagedown", "page_down"}:
-            self.move_selection(self.page_size)
+            if not self.app.page_title_grid(1, self):
+                self.move_selection(self.page_size)
             event.stop()
         elif event.key == "enter":
             selected = self.selected_media
@@ -591,6 +604,38 @@ UI_SELECTED_ACCENT = "#e5a00d"
 UI_GRID_TITLE = "#d8dee9"
 UI_GRID_MUTED = "#9aa3b8"
 UI_GRID_DIM = "#778196"
+
+
+class JumpToLetterScreen(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    JumpToLetterScreen {
+        align: center middle;
+        background: $background 70%;
+    }
+    JumpToLetterScreen > Vertical {
+        width: 80%;
+        max-width: 62;
+        height: auto;
+        padding: 1 2;
+        border: round $accent;
+        background: $surface;
+    }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Jump to letter")
+            yield Static("A B C D E F G H I J K L M\nN O P Q R S T U V W X Y Z")
+            yield Static("Type a letter · Esc: cancel")
+
+    def on_key(self, event: events.Key) -> None:
+        if event.character and re.fullmatch(r"[A-Za-z]", event.character):
+            event.stop()
+            self.dismiss(event.character.upper())
+
+    def action_cancel(self) -> None:
+        self.dismiss()
 
 
 class PlexWebLinkScreen(ModalScreen[None]):
@@ -761,6 +806,7 @@ class PlexTuiApp(App[None]):
         Binding("m", "focus_media", "Focus media list", show=False),
         Binding("d", "focus_details", "Focus details", show=False),
         Binding("v", "toggle_media_view", "View"),
+        Binding("J", "show_jump_to_letter", "Jump to Letter"),
         Binding(
             "left_square_bracket",
             "jump_alpha_previous",
@@ -1704,6 +1750,9 @@ class PlexTuiApp(App[None]):
             pass
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "show_jump_to_letter":
+            state = self.current_browse_state()
+            return bool(state and state.supports_letter_jump and not self.browse_overlay_visible())
         if action not in {"play_selected", "resume_selected"}:
             return True
         try:
@@ -1788,7 +1837,8 @@ class PlexTuiApp(App[None]):
         if source == "fuzzy_search":
             return
         page_revision = state.page_revision
-        loaded_count = max(state.next_start, len(state.items), self.config.page_size)
+        window_start = state.window_start
+        loaded_count = max(state.next_start - window_start, len(state.items), self.config.page_size)
         try:
             if source == "discover":
                 items: list[MediaItem] = []
@@ -1847,9 +1897,9 @@ class PlexTuiApp(App[None]):
                 if state.selected_library is None:
                     return
                 items = []
-                next_start = 0
+                next_start = window_start
                 total = 0
-                for start in range(0, loaded_count, self.config.page_size):
+                for start in range(window_start, window_start + loaded_count, self.config.page_size):
                     page = self.service.library_entry_page(
                         state.selected_library,
                         source.removeprefix("library:"),
@@ -2004,6 +2054,9 @@ class PlexTuiApp(App[None]):
                 return
             target_index = len(state.items) - 1
         elif target_index < 0:
+            if state.window_start:
+                self.load_earlier_title_page(state, target_index, state.page_revision)
+                return
             target_index = 0
         target = state.items[target_index]
         self.show_browse_state(state, selected_key=target.key)
@@ -2127,6 +2180,8 @@ class PlexTuiApp(App[None]):
             state.total = page.total
             state.page_revision += 1
             self.loading_more = False
+            if self.browse_overlay_visible():
+                return
             self.suppress_auto_load = True
             target_key = selected_key or first_new_key
             status = render_browse_status(state)
@@ -2782,6 +2837,118 @@ class PlexTuiApp(App[None]):
         if not self.media_grid_has_focus():
             return
         self.move_grid_selection(1)
+
+    def action_show_jump_to_letter(self) -> None:
+        state = self.current_browse_state()
+        if state is None or not state.supports_letter_jump or self.service is None or self.browse_overlay_visible():
+            return
+        self.invalidate_navigation_results()
+        token = self.navigation_token
+        revision = state.page_revision
+        selected = self.selected_media()
+        selected_key = selected.key if selected else None
+
+        def choose(letter: str | None) -> None:
+            if self.current_browse_state() is not state or self.navigation_token != token:
+                return
+            if state.page_revision != revision:
+                self.show_browse_state(state, selected_key=selected_key)
+            if letter:
+                self.set_status(f"Finding {letter} in {state.title}...")
+                self.jump_to_letter(state, letter, selected_key)
+
+        self.push_screen(JumpToLetterScreen(), callback=choose)
+
+    @navigation_work
+    def jump_to_letter(self, state: BrowseState, letter: str, selected_key: str | None) -> None:
+        service, library = self.service, state.selected_library
+        if service is None or library is None:
+            return
+        try:
+            result = service.library_letter_page(library, letter, self.config.page_size)
+        except Exception:
+            self.call_navigation_from_thread(
+                self.finish_title_jump, state, letter, selected_key, None, "Plex could not provide a matching letter index.",
+            )
+            return
+        self.call_navigation_from_thread(self.finish_title_jump, state, letter, selected_key, result)
+
+    def finish_title_jump(
+        self, state: BrowseState, letter: str, selected_key: str | None,
+        result: tuple[MediaPage, str] | None, error: str = "",
+    ) -> None:
+        if (
+            self.current_browse_state() is not state
+            or self.search_return_state is state
+            or self.browse_overlay_visible()
+        ):
+            return
+        current = self.selected_media()
+        if (current.key if current else None) != selected_key:
+            return
+        if result is None:
+            self.set_status(error or f"No titles starting with {letter} in {state.title}")
+            return
+        page, key = result
+        state.items = page.items
+        state.window_start = page.start
+        state.next_start = page.next_start
+        state.total = page.total
+        state.page_revision += 1
+        self.suppress_auto_load = True
+        item = state.items[selected_media_index(state.items, key)]
+        status = f"Jumped to {letter}: {item.title}"
+        self.show_browse_state(state, selected_key=key, status_after_refresh=status)
+        self.focus_media_browser()
+        self.set_status(status)
+
+    def page_title_grid(self, direction: int, grid: MediaGrid) -> bool:
+        state = self.current_browse_state()
+        if state is None or not state.supports_letter_jump or self.browse_overlay_visible():
+            return False
+        target_index = grid.selected_index + direction * grid.page_size
+        if target_index < 0 and state.window_start:
+            self.load_earlier_title_page(state, target_index, state.page_revision)
+            return True
+        if target_index >= len(state.items) and state.has_more:
+            self.load_more_media()
+            return True
+        return False
+
+    @navigation_work
+    def load_earlier_title_page(self, state: BrowseState, target_index: int, revision: int) -> None:
+        service, library = self.service, state.selected_library
+        if service is None or library is None or not state.window_start:
+            return
+        boundary = state.window_start
+        start = max(0, boundary - self.config.page_size)
+        try:
+            page = service.library_page(library, start, boundary - start)
+        except Exception:
+            page = None
+
+        def apply() -> None:
+            if (
+                self.current_browse_state() is not state
+                or state.page_revision != revision
+                or self.browse_overlay_visible()
+            ):
+                return
+            if (
+                page is None or page.next_start != boundary or page.total != state.total
+                or {item.key for item in page.items}.intersection(item.key for item in state.items)
+            ):
+                self.set_status("Couldn't load the previous page. Jump to a letter to refresh this section.")
+                return
+            state.items = page.items + state.items
+            state.window_start = page.start
+            state.page_revision += 1
+            target = state.items[max(0, len(page.items) + target_index)]
+            self.suppress_auto_load = True
+            self.show_browse_state(state, selected_key=target.key)
+            self.focus_media_browser()
+
+        self.call_navigation_from_thread(apply)
 
     def action_jump_alpha_previous(self) -> None:
         self.jump_alphabet(-1)
@@ -6882,6 +7049,7 @@ def render_help() -> str:
         "v: toggle list/grid view",
         "[: jump to previous alphabet section",
         "]: jump to next alphabet section",
+        "J: jump directly to a letter in a title-sorted movie or TV library",
         "left/right: move across grid cards",
         "pageup/pagedown or ctrl+u/ctrl+d: move one media page",
         "bracket keys: move one Live TV channel page; otherwise jump alphabet section",
@@ -7023,7 +7191,7 @@ def library_menu_description(library: LibraryItem) -> str:
 def can_search_locally(state: BrowseState) -> bool:
     # Keep Unwatched searches on Plex even on the last page so a playback
     # refresh can reapply both the title query and the active profile's filter.
-    return not state.has_more and not state.unwatched_only
+    return not state.has_more and not state.window_start and not state.unwatched_only
 
 
 def context_hint(row: object) -> str:
