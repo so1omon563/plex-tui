@@ -366,6 +366,9 @@ Persist Plex server `clientIdentifier` values so profile switches survive URL
 changes and never fall back silently to another server.
 When an identity is saved, it takes precedence over an exact URL match to a
 different server; URL-only matching is reserved for legacy unowned connections.
+Plex Web handoff is read-only and must use the exact movie and active server
+identifiers, never a Plex token or hosted catalog item. Keep the URL visible
+when a browser cannot launch or a terminal blocks clipboard access.
 Store hidden-library and library-order section keys per Plex server and apply
 them only when their saved identity matches the connected server.
 Use `SECURITY.md` for vulnerability reporting policy and keep it aligned with

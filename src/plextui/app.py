@@ -28,6 +28,7 @@ from textual.css.query import NoMatches
 from textual import events
 from textual.message import Message
 from textual.reactive import reactive
+from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.worker import Worker, get_current_worker
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
@@ -43,6 +44,7 @@ from .artwork import (
     render_artwork,
     render_protocol_artwork,
     resolve_protocol_renderer,
+    ssh_session_detected,
 )
 from .auth import LoginSession, ProfileChoice, ServerChoice, profile_choices, save_server_choice, switch_profile
 from .config import (
@@ -100,6 +102,7 @@ from .plex_service import (
     is_online_metadata,
     kind_label,
     media_details,
+    plex_web_movie_url,
     progress_bar,
     row_progress_marker,
     watched_state,
@@ -590,6 +593,47 @@ UI_GRID_MUTED = "#9aa3b8"
 UI_GRID_DIM = "#778196"
 
 
+class PlexWebLinkScreen(ModalScreen[None]):
+    DEFAULT_CSS = """
+    PlexWebLinkScreen {
+        align: center middle;
+        background: $background 70%;
+    }
+    PlexWebLinkScreen > Vertical {
+        width: 80%;
+        max-width: 84;
+        height: auto;
+        padding: 1 2;
+        border: round $accent;
+        background: $surface;
+    }
+    """
+    BINDINGS = [
+        Binding("c", "copy_link", "Copy link"),
+        Binding("escape", "dismiss_link", "Close"),
+    ]
+
+    def __init__(self, url: str, message: str) -> None:
+        super().__init__()
+        self.url = url
+        self.message = message
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(Text(self.message), id="plex-web-message")
+            yield Static(Text(self.url), id="plex-web-url")
+            yield Static("c: copy link · Esc: close")
+
+    def action_copy_link(self) -> None:
+        self.app.copy_to_clipboard(self.url)
+        self.query_one("#plex-web-message", Static).update(
+            "Copy sent to terminal. If clipboard access is blocked, select the link below."
+        )
+
+    def action_dismiss_link(self) -> None:
+        self.dismiss()
+
+
 class PlexTuiApp(App[None]):
     CSS = """
     Screen {
@@ -735,6 +779,8 @@ class PlexTuiApp(App[None]):
         Binding("escape", "back_or_clear", "Back"),
         Binding("p", "play_selected", "Play"),
         Binding("o", "play_optimized", "Optimized", show=False),
+        Binding("O", "open_in_plex_web", "Open in Plex Web", show=False),
+        Binding("Y", "copy_plex_web_link", "Copy Plex Link", show=False),
         Binding("V", "media_version_picker", "Version", show=False),
         Binding("P", "add_to_playlist", "Playlist", show=False),
         Binding("u", "toggle_bulk_selection", "Select", show=False),
@@ -2411,6 +2457,17 @@ class PlexTuiApp(App[None]):
         if status is not None:
             self.set_status(status)
 
+    def selected_movie_web_url(self, item: MediaItem) -> str | None:
+        if self.current_browse_state_source() in {"discover", "vod"}:
+            return None
+        return plex_web_movie_url(item, getattr(self.service, "server_identifier", ""))
+
+    def media_detail_actions(self, item: MediaItem) -> tuple[str, ...]:
+        actions = current_detail_actions(self.current_browse_state(), item)
+        if self.selected_movie_web_url(item):
+            return (*actions, "Plex Web: O opens / Y copies link")
+        return actions
+
     def show_media_details(self, item: MediaItem) -> None:
         self.detail_refresh_token += 1
         token = self.detail_refresh_token
@@ -2419,7 +2476,7 @@ class PlexTuiApp(App[None]):
             details,
             self.config,
             raw=item.raw,
-            context_actions=current_detail_actions(self.browsing_stack[-1] if self.browsing_stack else None, item),
+            context_actions=self.media_detail_actions(item),
         ))
         delay = GRID_DETAIL_REFRESH_DELAY if self.media_grid_visible() else LIST_DETAIL_REFRESH_DELAY
         self.schedule_media_detail_refresh(item, token, delay)
@@ -2502,7 +2559,7 @@ class PlexTuiApp(App[None]):
                 details,
                 self.config,
                 raw=full_item.raw,
-                context_actions=current_detail_actions(self.browsing_stack[-1] if self.browsing_stack else None, full_item),
+                context_actions=self.media_detail_actions(full_item),
             ))
             self.schedule_media_detail_artwork_refresh(full_item, details, token)
 
@@ -2615,10 +2672,7 @@ class PlexTuiApp(App[None]):
                         self.config,
                         artwork,
                         raw=full_item.raw,
-                        context_actions=current_detail_actions(
-                            self.browsing_stack[-1] if self.browsing_stack else None,
-                            full_item,
-                        ),
+                        context_actions=self.media_detail_actions(full_item),
                     ))
                 grid = self.query_one("#media-grid", MediaGrid)
                 if self.media_grid_visible() and card_artwork is not None:
@@ -4423,6 +4477,39 @@ class PlexTuiApp(App[None]):
             self.set_status(render_browse_status(state))
 
         self.call_navigation_from_thread(update)
+
+    def movie_web_url_for_action(self) -> str | None:
+        if self.browse_overlay_visible():
+            return None
+        movie = self.selected_media()
+        url = self.selected_movie_web_url(movie) if movie is not None else None
+        if not url:
+            self.set_status("Select a movie from your Plex server to open its Plex Web link")
+        return url
+
+    def action_open_in_plex_web(self) -> None:
+        url = self.movie_web_url_for_action()
+        if not url:
+            return
+        if ssh_session_detected():
+            self.push_screen(PlexWebLinkScreen(url, "SSH session: open this link on your local device."))
+            return
+        try:
+            opened = webbrowser.open(url)
+        except (OSError, webbrowser.Error):
+            opened = False
+        if opened:
+            self.set_status("Opened selected movie in Plex Web")
+        else:
+            self.push_screen(PlexWebLinkScreen(url, "Could not open a browser. Open this link manually."))
+
+    def action_copy_plex_web_link(self) -> None:
+        url = self.movie_web_url_for_action()
+        if url:
+            self.push_screen(PlexWebLinkScreen(
+                url, "Copy sent to terminal. If clipboard access is blocked, select the link below."
+            ))
+            self.copy_to_clipboard(url)
 
     def action_play_optimized(self) -> None:
         media = self.selected_media()
@@ -6743,6 +6830,8 @@ def render_help() -> str:
         "l: focus libraries",
         "m: focus media list",
         "d: focus details directly",
+        "O: open selected server movie in Plex Web",
+        "Y: copy or show its Plex Web link",
         "v: toggle list/grid view",
         "[: jump to previous alphabet section",
         "]: jump to next alphabet section",
