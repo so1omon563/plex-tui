@@ -184,6 +184,78 @@ def test_type_letter_and_continue_paging_in_same_library(monkeypatch, view, kind
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("view,nav_key", [("list", "down"), ("grid", "right")])
+@pytest.mark.parametrize(
+    "move_selection,switch_pane",
+    [(True, True), (True, False), (False, True), (False, False)],
+    ids=["selection_and_focus", "selection", "focus", "none"],
+)
+def test_delayed_page_up_respects_newer_selection_and_focus(monkeypatch, view, nav_key, move_selection, switch_pane):
+    started, release = threading.Event(), threading.Event()
+    library = LibraryItem("Movies", "1", "movie", None)
+    data = [movie(i, f"{'A' if i < 60 else 'B' if i < 120 else 'Z'}{i:04}") for i in range(145)]
+
+    class Service:
+        def library_letter_page(self, scoped, letter, size):
+            assert (scoped, letter, size) == (library, "B", 20)
+            return MediaPage(data[59:79], 59, len(data)), data[60].key
+
+        def library_page(self, scoped, start, size):
+            assert (scoped, start, size) == (library, 39, 20)
+            started.set()
+            assert release.wait(10)
+            return MediaPage(data[start:start + size], start, len(data))
+
+    monkeypatch.setattr(PlexTuiApp, "load_server", lambda *_: None)
+    monkeypatch.setattr(PlexTuiApp, "schedule_media_detail_refresh", lambda *_: None)
+
+    async def run():
+        app = PlexTuiApp()
+        async with app.run_test(size=(120, 35)) as pilot:
+            app.config = AppConfig(
+                "http://plex.test", "token", "client", media_view=view, page_size=20, auto_load_threshold=0,
+            )
+            app.service = Service()
+            state = BrowseState("Movies", data[:20], library, source="library:library", next_start=20, total=len(data))
+            app.browsing_stack = [state]
+            app.show_browse_state(state)
+            app.focus_media_browser()
+            await pilot.pause()
+
+            await pilot.press("J", "b")
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await pilot.pause()
+            assert state.window_start == 59
+            assert app.selected_media() == data[60]
+            media_browser = app.focused
+            assert getattr(media_browser, "id", None) == ("media-grid" if view == "grid" else "media")
+            step = media_browser.page_size if isinstance(media_browser, MediaGrid) else 20
+            page_target = data[max(39, 60 - step)]
+
+            try:
+                await pilot.press("pageup")
+                assert await asyncio.to_thread(started.wait, 3)
+                if move_selection:
+                    await pilot.press(nav_key)
+                if switch_pane:
+                    await pilot.press("l")
+                selection = data[61 if move_selection else 60]
+                focused = app.query_one("#libraries") if switch_pane else media_browser
+                assert (app.selected_media(), app.focused) == (selection, focused)
+            finally:
+                release.set()
+
+            await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+            await pilot.pause()
+            if move_selection or switch_pane:
+                assert (app.selected_media(), app.focused) == (selection, focused)
+            else:
+                assert (app.selected_media(), app.focused) == (page_target, media_browser)
+                assert state.items == data[39:79] and state.next_start == 79
+
+    asyncio.run(run())
+
+
 def test_slow_jump_cannot_replace_new_view(monkeypatch):
     started, release = threading.Event(), threading.Event()
     library = LibraryItem("Movies", "1", "movie", None)

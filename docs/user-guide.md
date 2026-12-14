@@ -193,7 +193,7 @@ selection, then use the same add/remove actions on the selected set.
 | `space` | Run the alternate action for a selected library |
 | `v` | Toggle list/grid view |
 | `J` | Open Jump to Letter in a title-sorted movie or TV library |
-| `pageup` / `pagedown` | Move one page in grid view |
+| `pageup` / `pagedown` | Move one page in list or grid view |
 | `,` | Show settings |
 | `escape` | Clear search, go back, or close current view |
 | `enter` | Open selected item |
