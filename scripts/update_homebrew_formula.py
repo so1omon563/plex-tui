@@ -11,11 +11,15 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+# Keep a known-good source dependency for this release's Homebrew recovery only.
+RECOVERY_CONSTRAINTS = {"0.20.4": "platformdirs==4.14.10"}
+
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         sdist = fetch_sdist("plex-tui", args.version)
-        resources = resolve_resources(args.version)
+        resources = resolve_resources(args.version, sdist["url"], sdist["sha256"])
         update_formula(args.formula, args.version, sdist["url"], sdist["sha256"], resources)
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -39,7 +43,9 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def fetch_sdist(project: str, version: str) -> dict[str, str]:
+def fetch_sdist(
+    project: str, version: str, *, cutoff: datetime | None = None
+) -> dict[str, str]:
     quoted_project = urllib.parse.quote(project)
     quoted_version = urllib.parse.quote(version)
     url = f"https://pypi.org/pypi/{quoted_project}/{quoted_version}/json"
@@ -50,6 +56,12 @@ def fetch_sdist(project: str, version: str) -> dict[str, str]:
         if file_info.get("packagetype") == "sdist":
             sdist_url = file_info.get("url")
             sha256 = file_info.get("digests", {}).get("sha256")
+            if cutoff is not None:
+                uploaded_at = file_info.get("upload_time_iso_8601")
+                if not isinstance(uploaded_at, str) or datetime.fromisoformat(
+                    uploaded_at.replace("Z", "+00:00")
+                ) >= cutoff:
+                    raise ValueError(f"sdist for {project} {version} is not older than {cutoff.isoformat()}")
             if isinstance(sdist_url, str) and isinstance(sha256, str):
                 name = data.get("info", {}).get("name", project)
                 if not isinstance(name, str):
@@ -59,26 +71,33 @@ def fetch_sdist(project: str, version: str) -> dict[str, str]:
     raise ValueError(f"PyPI has no sdist for {project} {version}")
 
 
-def resolve_resources(version: str) -> list[dict[str, str]]:
-    with tempfile.NamedTemporaryFile(suffix=".json") as report:
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--dry-run",
-                "--ignore-installed",
-                "--no-cache-dir",
-                "--disable-pip-version-check",
-                f"--report={report.name}",
-                f"plex-tui=={version}",
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
-        report.seek(0)
-        data: dict[str, Any] = json.load(report)
+def resolve_resources(
+    version: str, source_url: str, source_sha256: str
+) -> list[dict[str, str]]:
+    # Use an exact, verified URL for the release itself so a brand-new plex-tui
+    # upload remains eligible; the cooldown applies to indexed dependencies.
+    cutoff = datetime.now(UTC) - timedelta(days=1)
+    with tempfile.TemporaryDirectory() as temp_dir:
+        report = Path(temp_dir) / "report.json"
+        command = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--dry-run",
+            "--ignore-installed",
+            "--no-cache-dir",
+            "--disable-pip-version-check",
+            f"--uploaded-prior-to={cutoff.isoformat()}",
+            f"--report={report}",
+        ]
+        if constraint := RECOVERY_CONSTRAINTS.get(version):
+            constraint_path = Path(temp_dir) / "constraints.txt"
+            constraint_path.write_text(f"{constraint}\n", encoding="utf-8")
+            command.extend(["--constraint", str(constraint_path)])
+        command.append(f"plex-tui @ {source_url}#sha256={source_sha256}")
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+        data: dict[str, Any] = json.loads(report.read_text(encoding="utf-8"))
 
     resources: list[dict[str, str]] = []
     for item in data.get("install", []):
@@ -89,7 +108,7 @@ def resolve_resources(version: str) -> list[dict[str, str]]:
             continue
         if normalize_name(name) == "plex-tui":
             continue
-        resources.append(fetch_sdist(name, package_version))
+        resources.append(fetch_sdist(name, package_version, cutoff=cutoff))
 
     return sorted(resources, key=lambda resource: normalize_name(resource["name"]))
 
