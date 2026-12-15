@@ -1,6 +1,11 @@
 name: Post-release Homebrew Publish
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/post-release-homebrew.yml"
+      - "scripts/update_homebrew_formula.py"
+      - "scripts/prepare_homebrew_bottle_assets.py"
   workflow_run:
     workflows: ["Version Bump and Release"]
     types: ["completed"]
@@ -17,8 +22,10 @@ env:
 
 jobs:
   publish-tap:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: macos-15
+    env:
+      VALIDATE_ONLY: ${{ github.event_name == 'pull_request' }}
     permissions:
       contents: read
 
@@ -31,7 +38,11 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Set up pip with release cooldown support
+        run: python -m pip install --disable-pip-version-check "pip==26.3"
+
       - name: Check packaging PR token
+        if: github.event_name != 'pull_request'
         env:
           PACKAGING_PR_TOKEN: ${{ secrets.PACKAGING_PR_TOKEN }}
           GH_TOKEN: ${{ secrets.PACKAGING_PR_TOKEN }}
@@ -118,10 +129,8 @@ jobs:
       - name: Tap Homebrew repository
         if: steps.release.outputs.publish == 'true'
         id: tap
-        env:
-          PACKAGING_PR_TOKEN: ${{ secrets.PACKAGING_PR_TOKEN }}
         run: |
-          brew tap so1omon563/plex-tui "https://x-access-token:${PACKAGING_PR_TOKEN}@github.com/so1omon563/homebrew-plex-tui.git"
+          brew tap so1omon563/plex-tui https://github.com/so1omon563/homebrew-plex-tui.git
           echo "path=$(brew --repo so1omon563/plex-tui)" >> "$GITHUB_OUTPUT"
 
       - name: Wait for PyPI package availability
@@ -134,6 +143,7 @@ jobs:
           for attempt in {1..60}; do
             if python -m pip install \
               --dry-run \
+              --no-deps \
               --ignore-installed \
               --no-cache-dir \
               --disable-pip-version-check \
@@ -168,6 +178,9 @@ jobs:
           bottle_release="plex-tui-${VERSION}"
           bottle_root_url="https://github.com/so1omon563/homebrew-plex-tui/releases/download/${bottle_release}"
           needed=false
+          if [ "$VALIDATE_ONLY" = "true" ]; then
+            needed=true
+          fi
 
           if ! git diff --quiet -- Formula/plex-tui.rb; then
             needed=true
@@ -216,6 +229,8 @@ jobs:
           kill "$heartbeat_pid" 2>/dev/null || true
           trap - EXIT
 
+          brew test so1omon563/plex-tui/plex-tui
+
           rm -f plex-tui--*.bottle.json plex-tui--*.bottle.tar.gz
           brew bottle \
             --json \
@@ -244,7 +259,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Publish Homebrew bottle assets
-        if: steps.release.outputs.publish == 'true' && steps.tap-update.outputs.needed == 'true'
+        if: github.event_name != 'pull_request' && steps.release.outputs.publish == 'true' && steps.tap-update.outputs.needed == 'true'
         working-directory: ${{ steps.bottle.outputs.upload_dir }}
         env:
           GH_TOKEN: ${{ secrets.PACKAGING_PR_TOKEN }}
@@ -270,16 +285,17 @@ jobs:
             --clobber
 
       - name: Audit formula
-        if: steps.release.outputs.publish == 'true' && steps.tap-update.outputs.needed == 'true'
+        if: github.event_name != 'pull_request' && steps.release.outputs.publish == 'true' && steps.tap-update.outputs.needed == 'true'
         working-directory: ${{ steps.tap.outputs.path }}
         run: |
           brew audit --strict --online so1omon563/plex-tui/plex-tui
 
       - name: Commit tap update
-        if: steps.release.outputs.publish == 'true' && steps.tap-update.outputs.needed == 'true'
+        if: github.event_name != 'pull_request' && steps.release.outputs.publish == 'true' && steps.tap-update.outputs.needed == 'true'
         id: commit
         working-directory: ${{ steps.tap.outputs.path }}
         env:
+          PACKAGING_PR_TOKEN: ${{ secrets.PACKAGING_PR_TOKEN }}
           VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
@@ -308,13 +324,13 @@ jobs:
             git add Formula/plex-tui.rb
             git commit -m "Update plex-tui to ${VERSION}"
           fi
-          git push origin "$branch"
+          git push "https://x-access-token:${PACKAGING_PR_TOKEN}@github.com/so1omon563/homebrew-plex-tui.git" "$branch"
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
       - name: Open and merge tap pull request
-        if: steps.release.outputs.publish == 'true' && steps.commit.outputs.changed == 'true'
+        if: github.event_name != 'pull_request' && steps.release.outputs.publish == 'true' && steps.commit.outputs.changed == 'true'
         working-directory: ${{ steps.tap.outputs.path }}
         env:
           GH_TOKEN: ${{ secrets.PACKAGING_PR_TOKEN }}
