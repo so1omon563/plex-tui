@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -395,6 +398,58 @@ def test_update_homebrew_formula_updates_top_level_source_and_test(tmp_path):
             "",
         ]
     )
+
+
+@pytest.mark.parametrize("version, expected_constraint", [("0.20.4", "platformdirs==4.14.10"), ("0.20.5", None)])
+def test_homebrew_resolver_cools_dependencies_but_uses_exact_release_source(
+    monkeypatch, version, expected_constraint
+):
+    now = datetime.now(UTC)
+    source = f"https://files.pythonhosted.org/packages/plex_tui-{version}.tar.gz"
+    cutoff_seen = []
+
+    def run(command, **kwargs):
+        assert kwargs["check"]
+        assert command[-1] == f"plex-tui @ {source}#sha256=abc"
+        cutoff = datetime.fromisoformat(
+            next(arg.split("=", 1)[1] for arg in command if arg.startswith("--uploaded-prior-to="))
+        )
+        assert abs((now - timedelta(days=1)) - cutoff) < timedelta(seconds=10)
+        cutoff_seen.append(cutoff)
+        if expected_constraint:
+            assert Path(command[command.index("--constraint") + 1]).read_text().strip() == expected_constraint
+        else:
+            assert "--constraint" not in command
+        report = next(arg.split("=", 1)[1] for arg in command if arg.startswith("--report="))
+        Path(report).write_text(json.dumps({"install": [
+            {"metadata": {"name": "Plex_TUI", "version": version}},
+            {"metadata": {"name": "platformdirs", "version": "4.14.10"}},
+        ]}), encoding="utf-8")
+
+    def fetch(name, version, *, cutoff):
+        assert (name, version, cutoff) == ("platformdirs", "4.14.10", cutoff_seen[0])
+        return {"name": name}
+
+    monkeypatch.setattr(update_homebrew_formula.subprocess, "run", run)
+    monkeypatch.setattr(update_homebrew_formula, "fetch_sdist", fetch)
+    assert update_homebrew_formula.resolve_resources(version, source, "abc") == [{"name": "platformdirs"}]
+
+
+def test_homebrew_rejects_resource_sdist_newer_than_cutoff(monkeypatch):
+    record = {"urls": [{
+        "packagetype": "sdist",
+        "url": "https://files.pythonhosted.org/packages/some-resource.tar.gz",
+        "digests": {"sha256": "abc"},
+        "upload_time_iso_8601": "2026-12-14T23:46:02Z",
+    }]}
+    monkeypatch.setattr(
+        update_homebrew_formula.urllib.request, "urlopen",
+        lambda *args, **kwargs: io.StringIO(json.dumps(record)),
+    )
+    cutoff = datetime(2026, 12, 14, 3, 24, 52, tzinfo=UTC)
+    with pytest.raises(ValueError, match="sdist.*is not older"):
+        update_homebrew_formula.fetch_sdist("resource", "1.0.0", cutoff=cutoff)
+    assert update_homebrew_formula.fetch_sdist("resource", "1.0.0")["sha256"] == "abc"
 
 
 def write_release_fixture(
